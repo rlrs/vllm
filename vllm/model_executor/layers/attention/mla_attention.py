@@ -291,6 +291,16 @@ logger = init_logger(__name__)
 _FP8_DTYPE = current_platform.fp8_dtype()
 
 
+def _get_num_decode_tokens_for_pcp(
+    attn_metadata: AttentionMetadata | None,
+    use_pcp: bool,
+) -> int | None:
+    """Read PCP-only metadata only when prefix context parallelism is active."""
+    if not use_pcp or attn_metadata is None:
+        return None
+    return cast("MLACommonMetadata", attn_metadata).num_decode_tokens
+
+
 def _detect_output_quant_key(
     output: torch.Tensor,
     output_scale: torch.Tensor | None,
@@ -628,9 +638,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     kv_c_normed,
                     k_pe,
                     layer_slot_mapping,
-                    attn_metadata.num_decode_tokens
-                    if attn_metadata is not None
-                    else None,
+                    _get_num_decode_tokens_for_pcp(
+                        attn_metadata,
+                        self.use_pcp,
+                    ),
                     self.use_pcp,
                 )
             )
@@ -1168,7 +1179,10 @@ def unified_mla_kv_cache_update(
             kv_c_normed,
             k_pe,
             layer_slot_mapping,
-            attn_metadata.num_decode_tokens if attn_metadata is not None else None,
+            _get_num_decode_tokens_for_pcp(
+                attn_metadata,
+                attn_layer.use_pcp,
+            ),
             attn_layer.use_pcp,
         )
         attn_layer.impl.do_kv_cache_update(  # type: ignore[attr-defined]
