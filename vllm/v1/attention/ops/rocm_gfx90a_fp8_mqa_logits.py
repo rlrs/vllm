@@ -16,6 +16,7 @@ from vllm.triton_utils import tl, triton
 
 _HEADS = 32
 _HEAD_DIM = 128
+_BLOCK_M = 2
 _BLOCK_N = 64
 
 
@@ -51,24 +52,31 @@ def _fp8_mqa_logits_gfx90a_kernel(
     logits_ptr,
     logits_stride_query: tl.int64,
     logits_stride_token: tl.int64,
+    num_queries,
     num_keys,
     HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
     key_tile = tl.program_id(0)
-    query = tl.program_id(1)
+    query_tile = tl.program_id(1)
 
     key_offsets = key_tile * BLOCK_N + tl.arange(0, BLOCK_N)
-    head_offsets = tl.arange(0, HEADS)
+    query_head_offsets = tl.arange(0, BLOCK_M * HEADS)
+    query_offsets = query_tile * BLOCK_M + query_head_offsets // HEADS
+    head_offsets = query_head_offsets % HEADS
     dim_offsets = tl.arange(0, HEAD_DIM)
+    valid_query = query_offsets < num_queries
     valid_key = key_offsets < num_keys
 
     q = tl.load(
         q_ptr
-        + query * q_stride_query
+        + query_offsets[:, None] * q_stride_query
         + head_offsets[:, None] * q_stride_head
-        + dim_offsets[None, :] * q_stride_dim
+        + dim_offsets[None, :] * q_stride_dim,
+        mask=valid_query[:, None],
+        other=0.0,
     ).to(tl.float16)
     k = tl.load(
         k_ptr
@@ -87,18 +95,43 @@ def _fp8_mqa_logits_gfx90a_kernel(
     per_head_scores *= scales[None, :]
     per_head_scores = tl.maximum(per_head_scores, 0.0)
     weights = tl.load(
-        weights_ptr + query * weights_stride_query + head_offsets * weights_stride_head
+        weights_ptr
+        + query_offsets * weights_stride_query
+        + head_offsets * weights_stride_head,
+        mask=valid_query,
+        other=0.0,
     )
-    logits = tl.sum(per_head_scores * weights[:, None], axis=0)
+    weighted_scores = tl.reshape(
+        per_head_scores * weights[:, None],
+        (BLOCK_M, HEADS, BLOCK_N),
+    )
+    logits = tl.sum(weighted_scores, axis=1)
 
-    row_start = tl.load(row_starts_ptr + query)
-    row_end = tl.load(row_ends_ptr + query)
-    valid = valid_key & (key_offsets >= row_start) & (key_offsets < row_end)
+    tile_queries = query_tile * BLOCK_M + tl.arange(0, BLOCK_M)
+    valid_tile_query = tile_queries < num_queries
+    row_start = tl.load(
+        row_starts_ptr + tile_queries,
+        mask=valid_tile_query,
+        other=0,
+    )
+    row_end = tl.load(
+        row_ends_ptr + tile_queries,
+        mask=valid_tile_query,
+        other=0,
+    )
+    valid = (
+        valid_tile_query[:, None]
+        & valid_key[None, :]
+        & (key_offsets[None, :] >= row_start[:, None])
+        & (key_offsets[None, :] < row_end[:, None])
+    )
     logits = tl.where(valid, logits, float("-inf"))
     tl.store(
-        logits_ptr + query * logits_stride_query + key_offsets * logits_stride_token,
+        logits_ptr
+        + tile_queries[:, None] * logits_stride_query
+        + key_offsets[None, :] * logits_stride_token,
         logits,
-        mask=valid_key,
+        mask=valid_tile_query[:, None] & valid_key[None, :],
     )
 
 
@@ -250,7 +283,11 @@ def fp8_mqa_logits_gfx90a(
         device=q.device,
         dtype=torch.float32,
     )
-    grid = (triton.cdiv(num_keys, _BLOCK_N), num_queries)
+    block_m = 1 if num_queries == 1 else _BLOCK_M
+    grid = (
+        triton.cdiv(num_keys, _BLOCK_N),
+        triton.cdiv(num_queries, block_m),
+    )
     _fp8_mqa_logits_gfx90a_kernel[grid](
         q,
         q.stride(0),
@@ -269,9 +306,11 @@ def fp8_mqa_logits_gfx90a(
         logits,
         logits.stride(0),
         logits.stride(1),
+        num_queries,
         num_keys,
         HEADS=_HEADS,
         HEAD_DIM=_HEAD_DIM,
+        BLOCK_M=block_m,
         BLOCK_N=_BLOCK_N,
         num_warps=4,
         num_stages=1,

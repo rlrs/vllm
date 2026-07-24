@@ -85,7 +85,7 @@ def test_launch_allocates_only_reduced_logits(monkeypatch):
         device=inputs[0].device,
         dtype=torch.float32,
     )
-    kernel.__getitem__.assert_called_once_with((5, 4))
+    kernel.__getitem__.assert_called_once_with((5, 2))
     launch.assert_called_once()
 
 
@@ -163,7 +163,7 @@ def _is_gfx90a() -> bool:
 
 
 @pytest.mark.skipif(not _is_gfx90a(), reason="requires a gfx90a ROCm GPU")
-@pytest.mark.parametrize(("num_queries", "num_keys"), ((1, 65), (7, 257)))
+@pytest.mark.parametrize(("num_queries", "num_keys"), ((1, 65), (2, 257), (7, 257)))
 def test_kernel_matches_torch(num_queries, num_keys):
     torch.manual_seed(91 + num_queries)
     q = (
