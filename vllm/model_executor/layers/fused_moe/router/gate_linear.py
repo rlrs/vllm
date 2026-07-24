@@ -6,7 +6,10 @@ from torch.nn.parameter import Parameter
 import vllm._custom_ops as ops
 from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
-from vllm.model_executor.custom_op import PluggableLayer
+from vllm.model_executor.custom_op import PluggableLayer, maybe_get_oot_by_class
+from vllm.model_executor.layers.fused_moe.router.platform_gate_linear import (
+    resolve_platform_gate_linear,
+)
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -45,6 +48,18 @@ class GateLinear(ReplicatedLinear):
     #   (3072, 256) -> MiniMax-M2/M2.5,  (6144, 128) -> MiniMax-M3
     FP32_SUPPORTED_SHAPES = {(3072, 256), (6144, 128), (6144, 256)}
     FP32_MAX_TOKENS = 32
+
+    def __new__(cls, *args, **kwargs):
+        if cls is GateLinear:
+            oot_layer_cls = maybe_get_oot_by_class(GateLinear)
+            if oot_layer_cls is not GateLinear:
+                return super().__new__(oot_layer_cls)
+
+            platform_layer_cls = resolve_platform_gate_linear(GateLinear)
+            if platform_layer_cls is not GateLinear:
+                return super().__new__(platform_layer_cls)
+
+        return super().__new__(cls)
 
     def __init__(
         self,
