@@ -1,0 +1,329 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+
+from vllm.v1.attention.ops import rocm_gfx90a_fp8_paged_mqa_logits as paged_mqa
+from vllm.v1.attention.ops.rocm_gfx90a_fp8_paged_mqa_logits import (
+    _validate_fp8_paged_mqa_inputs,
+    can_use_fp8_paged_mqa_gfx90a,
+    fp8_paged_mqa_logits_gfx90a,
+)
+
+
+def make_fake_inputs(
+    *,
+    q_shape=(2, 1, 32, 128),
+    q_dtype=torch.float8_e4m3fn,
+    cache_shape=(32, 64, 1, 132),
+    table_width=None,
+):
+    batch_size = q_shape[0]
+    block_size = cache_shape[1]
+    if table_width is None:
+        table_width = 32768 // block_size
+    with FakeTensorMode():
+        q = torch.empty(q_shape, device="cuda", dtype=q_dtype)
+        kv_cache = torch.empty(
+            cache_shape,
+            device="cuda",
+            dtype=torch.uint8,
+        )
+        weights = torch.empty(
+            (batch_size, 32),
+            device="cuda",
+            dtype=torch.float32,
+        )
+        context_lens = torch.empty(
+            (batch_size,),
+            device="cuda",
+            dtype=torch.int32,
+        )
+        block_tables = torch.empty(
+            (batch_size, table_width),
+            device="cuda",
+            dtype=torch.int32,
+        )
+    return q, kv_cache, weights, context_lens, block_tables
+
+
+@pytest.mark.parametrize("block_size", (16, 32, 64))
+def test_validate_accepts_measured_page_sizes(block_size):
+    inputs = make_fake_inputs(cache_shape=(32, block_size, 1, 132))
+
+    batch_size, heads, head_dim, actual_block_size, context_lens = (
+        _validate_fp8_paged_mqa_inputs(*inputs, 32768)
+    )
+
+    assert (batch_size, heads, head_dim) == (2, 32, 128)
+    assert actual_block_size == block_size
+    assert context_lens.shape == (2,)
+
+
+@pytest.mark.parametrize(
+    ("input_overrides", "message"),
+    (
+        ({"q_shape": (2, 2, 32, 128)}, "only next_n == 1"),
+        ({"q_shape": (2, 1, 16, 128)}, "only 32 indexer heads"),
+        ({"q_shape": (2, 1, 32, 64)}, "head dimension 128"),
+        ({"q_dtype": torch.float8_e4m3fnuz}, "OCP torch.float8_e4m3fn"),
+        (
+            {"cache_shape": (32, 1, 1, 132)},
+            r"block_size in \{16, 32, 64\}",
+        ),
+        (
+            {"cache_shape": (32, 8, 1, 132)},
+            r"block_size in \{16, 32, 64\}",
+        ),
+    ),
+)
+def test_validate_rejects_other_contracts(input_overrides, message):
+    inputs = make_fake_inputs(**input_overrides)
+
+    with pytest.raises(ValueError, match=message):
+        _validate_fp8_paged_mqa_inputs(*inputs, 32768)
+
+
+def test_validate_rejects_short_block_table():
+    inputs = make_fake_inputs(table_width=511)
+
+    with pytest.raises(ValueError, match="do not cover max_model_len"):
+        _validate_fp8_paged_mqa_inputs(*inputs, 32768)
+
+
+def test_can_use_is_total_for_unsupported_inputs():
+    inputs = make_fake_inputs(q_shape=(2, 2, 32, 128))
+
+    assert not can_use_fp8_paged_mqa_gfx90a(*inputs, 32768)
+    assert not can_use_fp8_paged_mqa_gfx90a(
+        object(),
+        *inputs[1:],
+        32768,
+    )
+
+
+def test_direct_call_rejects_non_gfx90a(monkeypatch):
+    inputs = make_fake_inputs()
+    monkeypatch.setattr(torch.version, "hip", "7.1")
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _index: SimpleNamespace(gcnArchName="gfx942:sramecc+:xnack-"),
+    )
+    paged_mqa._require_gfx90a.cache_clear()
+
+    with pytest.raises(RuntimeError, match="validated only on gfx90a"):
+        fp8_paged_mqa_logits_gfx90a(*inputs, 32768)
+
+    paged_mqa._require_gfx90a.cache_clear()
+
+
+def test_rocm_dispatch_selects_only_exact_gfx90a_contract(monkeypatch):
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse
+
+    inputs = make_fake_inputs()
+    result = object()
+    custom = MagicMock(return_value=result)
+    mock_aiter_module = MagicMock()
+
+    monkeypatch.setattr(rocm_aiter_mla_sparse, "_ON_GFX90A", True)
+    monkeypatch.setattr(
+        paged_mqa,
+        "try_fp8_paged_mqa_logits_gfx90a",
+        custom,
+    )
+
+    with patch.dict(
+        sys.modules,
+        {"vllm._aiter_ops": mock_aiter_module},
+    ):
+        actual = rocm_aiter_mla_sparse.rocm_fp8_paged_mqa_logits(
+            *inputs,
+            schedule_metadata=torch.empty(0),
+            max_model_len=32768,
+        )
+
+    assert actual is result
+    custom.assert_called_once_with(*inputs, 32768)
+
+
+def test_rocm_dispatch_preserves_existing_fallback(monkeypatch):
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse
+
+    inputs = make_fake_inputs(q_shape=(2, 2, 32, 128))
+    result = object()
+    fallback = MagicMock(return_value=result)
+    mock_rocm_ops = MagicMock()
+    mock_rocm_ops.is_enabled.return_value = False
+    mock_aiter_module = SimpleNamespace(rocm_aiter_ops=mock_rocm_ops)
+
+    monkeypatch.setattr(rocm_aiter_mla_sparse, "_ON_GFX90A", True)
+    monkeypatch.setattr(
+        rocm_aiter_mla_sparse,
+        "fp8_paged_mqa_logits_torch",
+        fallback,
+    )
+
+    with patch.dict(
+        sys.modules,
+        {"vllm._aiter_ops": mock_aiter_module},
+    ):
+        actual = rocm_aiter_mla_sparse.rocm_fp8_paged_mqa_logits(
+            *inputs,
+            schedule_metadata=torch.empty(0),
+            max_model_len=32768,
+        )
+
+    assert actual is result
+    fallback.assert_called_once_with(*inputs, 32768)
+
+
+def _is_gfx90a() -> bool:
+    if not torch.cuda.is_available() or torch.version.hip is None:
+        return False
+    properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return str(getattr(properties, "gcnArchName", "")).split(":")[0] == "gfx90a"
+
+
+@pytest.mark.skipif(not _is_gfx90a(), reason="requires a gfx90a ROCm GPU")
+@pytest.mark.parametrize("block_size", (16, 32, 64))
+@pytest.mark.parametrize("scale_fmt", ("float32", "ue8m0"))
+def test_kernel_reads_vllm_preshuffled_cache(block_size, scale_fmt):
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        indexer_k_quant_and_cache_triton,
+    )
+
+    torch.manual_seed(83 + block_size)
+    num_blocks = 4
+    batch_size = 2
+    head_dim = 128
+    max_model_len = 2 * block_size
+    num_physical_tokens = num_blocks * block_size
+
+    source_k = torch.randn(
+        (num_physical_tokens, head_dim),
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    cache = torch.empty(
+        (num_blocks, block_size, 1, head_dim + 4),
+        device="cuda",
+        dtype=torch.uint8,
+    )
+    slot_mapping = torch.arange(
+        num_physical_tokens,
+        device="cuda",
+        dtype=torch.int64,
+    )
+    indexer_k_quant_and_cache_triton(
+        source_k,
+        cache,
+        slot_mapping,
+        quant_block_size=128,
+        scale_fmt=scale_fmt,
+    )
+
+    # Decode the writer's output independently of the reader under test.
+    # Recomputing the FP8 conversion with PyTorch is not exact for float32
+    # scales: Triton's division can place values on the other side of an FP8
+    # rounding boundary.
+    packed_cache = cache.view(num_blocks, -1)
+    value_width = block_size * head_dim
+    quantized_k = (
+        packed_cache[:, :value_width]
+        .view(torch.float8_e4m3fn)
+        .reshape(num_blocks, block_size // 16, head_dim // 16, 16, 16)
+        .permute(0, 1, 3, 2, 4)
+        .reshape(num_physical_tokens, head_dim)
+    )
+    scale = packed_cache[:, value_width:].view(torch.float32).reshape(-1)
+
+    q = (
+        torch.randn(
+            (batch_size, 1, 32, head_dim),
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        .to(torch.float8_e4m3fn)
+        .contiguous()
+    )
+    weights = torch.randn(
+        (batch_size, 32),
+        device="cuda",
+        dtype=torch.float32,
+    )
+    context_lens = torch.tensor(
+        [max(1, max_model_len - 3), block_size + 1],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    block_tables = torch.tensor(
+        [[2, 0], [3, 1]],
+        device="cuda",
+        dtype=torch.int32,
+    )
+
+    if block_size == 64 and scale_fmt == "ue8m0":
+        fp8_paged_mqa_logits_gfx90a(
+            q,
+            cache,
+            weights,
+            context_lens,
+            block_tables,
+            max_model_len,
+        )
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = fp8_paged_mqa_logits_gfx90a(
+                q,
+                cache,
+                weights,
+                context_lens,
+                block_tables,
+                max_model_len,
+            )
+        graph.replay()
+    else:
+        actual = fp8_paged_mqa_logits_gfx90a(
+            q,
+            cache,
+            weights,
+            context_lens,
+            block_tables,
+            max_model_len,
+        )
+
+    expected = torch.full_like(actual, float("-inf"))
+    for batch_idx in range(batch_size):
+        physical_tokens = torch.cat(
+            [
+                torch.arange(
+                    int(block_tables[batch_idx, page].item()) * block_size,
+                    (int(block_tables[batch_idx, page].item()) + 1) * block_size,
+                    device="cuda",
+                )
+                for page in range(block_tables.shape[1])
+            ]
+        )
+        context_len = int(context_lens[batch_idx].item())
+        physical_tokens = physical_tokens[:context_len]
+        scores = torch.relu(
+            q[batch_idx, 0].float() @ quantized_k[physical_tokens].float().T
+        )
+        scores = (scores * weights[batch_idx, :, None]).sum(dim=0)
+        scores *= scale[physical_tokens]
+        expected[batch_idx, :context_len] = scores
+
+    torch.testing.assert_close(
+        actual,
+        expected,
+        rtol=5.0e-5,
+        atol=5.0e-5,
+    )
