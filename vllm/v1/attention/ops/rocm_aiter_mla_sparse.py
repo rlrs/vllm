@@ -19,8 +19,9 @@ from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if current_platform.is_rocm():
-    from vllm.platforms.rocm import _ON_GFX942, _ON_GFX950
+    from vllm.platforms.rocm import _ON_GFX90A, _ON_GFX942, _ON_GFX950
 else:
+    _ON_GFX90A = False
     _ON_GFX942 = False
     _ON_GFX950 = False
 
@@ -416,6 +417,22 @@ def rocm_fp8_paged_mqa_logits(
     # if rocm_aiter_ops.is_enabled():
     batch_size, next_n = q_fp8.shape[:2]
     block_size = kv_cache_fp8.shape[1]
+
+    if _ON_GFX90A:
+        from vllm.v1.attention.ops.rocm_gfx90a_fp8_paged_mqa_logits import (
+            try_fp8_paged_mqa_logits_gfx90a,
+        )
+
+        gfx90a_logits = try_fp8_paged_mqa_logits_gfx90a(
+            q_fp8,
+            kv_cache_fp8,
+            weights,
+            context_lens,
+            block_tables,
+            max_model_len,
+        )
+        if gfx90a_logits is not None:
+            return gfx90a_logits
 
     if rocm_aiter_ops.is_enabled():
         aiter_paged_mqa_logits_module = paged_mqa_logits_module()
