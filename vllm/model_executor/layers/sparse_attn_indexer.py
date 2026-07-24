@@ -48,6 +48,18 @@ RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
 # MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
 MXFP4_BLOCK_SIZE = 32
 
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import _ON_GFX90A
+
+    if _ON_GFX90A:
+        from vllm.v1.attention.ops.rocm_gfx90a_sparse_indexer import (
+            register_gfx90a_sparse_indexer_op,
+        )
+
+        register_gfx90a_sparse_indexer_op()
+else:
+    _ON_GFX90A = False
+
 
 def _assert_cutedsl_dcp_merge_supported(
     logits: torch.Tensor,
@@ -866,6 +878,23 @@ class SparseAttnIndexer(CustomOp):
         )
         if rocm_aiter_ops.is_enabled():
             return torch.ops.vllm.rocm_aiter_sparse_attn_indexer(
+                hidden_states,
+                _encode_layer_name(self.k_cache.prefix),
+                self.k_cache.kv_cache,
+                q_quant,
+                k,
+                weights,
+                self.quant_block_size,
+                self.scale_fmt,
+                self.topk_tokens,
+                self.head_dim,
+                self.max_model_len,
+                self.max_total_seq_len,
+                self.topk_indices_buffer,
+                skip_k_cache_insert=self.skip_k_cache_insert,
+            )
+        if _ON_GFX90A:
+            return torch.ops.vllm.rocm_gfx90a_sparse_attn_indexer(
                 hidden_states,
                 _encode_layer_name(self.k_cache.prefix),
                 self.k_cache.kv_cache,

@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -838,30 +839,51 @@ def rocm_aiter_sparse_attn_indexer(
         assert batch_size == decode_metadata.seq_lens.shape[0]
         num_padded_tokens = batch_size * next_n
 
-        logits = rocm_fp8_paged_mqa_logits(
-            padded_q_fp8_decode_tokens,
-            kv_cache,
-            weights[:num_padded_tokens],
-            decode_metadata.seq_lens,
-            decode_metadata.block_table,
-            decode_metadata.schedule_metadata,
-            max_model_len=max_model_len,
-            max_context_len=min(layer_attn_metadata.max_seq_len, max_model_len),
-        )
-
         topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
-        num_rows = logits.shape[0]
+        short_context_filled = False
+        if _ON_GFX90A:
+            from vllm.v1.attention.ops.rocm_gfx90a_sparse_indexer import (
+                try_fill_short_context_topk_indices_gfx90a,
+            )
 
-        torch.ops._C.top_k_per_row_decode(
-            logits,
-            next_n,
-            decode_metadata.seq_lens,
-            topk_indices,
-            num_rows,
-            logits.stride(0),
-            logits.stride(1),
-            topk_tokens,
-        )
+            short_context_filled = try_fill_short_context_topk_indices_gfx90a(
+                topk_indices,
+                decode_metadata.seq_lens,
+                next_n=next_n,
+                max_context_len=layer_attn_metadata.max_seq_len,
+                max_model_len=max_model_len,
+                topk_tokens=topk_tokens,
+                global_seq_lens=decode_metadata.global_seq_lens,
+                full_cudagraph=(
+                    get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+                ),
+            )
+
+        if not short_context_filled:
+            logits = rocm_fp8_paged_mqa_logits(
+                padded_q_fp8_decode_tokens,
+                kv_cache,
+                weights[:num_padded_tokens],
+                decode_metadata.seq_lens,
+                decode_metadata.block_table,
+                decode_metadata.schedule_metadata,
+                max_model_len=max_model_len,
+                max_context_len=min(
+                    layer_attn_metadata.max_seq_len,
+                    max_model_len,
+                ),
+            )
+            num_rows = logits.shape[0]
+            torch.ops._C.top_k_per_row_decode(
+                logits,
+                next_n,
+                decode_metadata.seq_lens,
+                topk_indices,
+                num_rows,
+                logits.stride(0),
+                logits.stride(1),
+                topk_tokens,
+            )
 
         if decode_metadata.requires_padding:
             # if padded, we need to unpack
