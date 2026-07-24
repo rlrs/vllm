@@ -28,12 +28,17 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
     GroupedTopKRouter,
 )
+from vllm.model_executor.layers.fused_moe.router.platform_grouped_topk_router import (
+    resolve_platform_grouped_topk_router,
+)
 from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
     RoutingSimulatorRouter,
 )
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
     ZeroExpertRouter,
 )
+
+_GROUPED_TOPK_ROUTER_CLS = resolve_platform_grouped_topk_router(GroupedTopKRouter)
 
 
 def create_fused_moe_router(
@@ -143,7 +148,7 @@ def create_fused_moe_router(
                 "num_expert_group and topk_group must be provided when "
                 "use_grouped_topk is True"
             )
-        grouped_topk_router = GroupedTopKRouter(
+        grouped_topk_router = _GROUPED_TOPK_ROUTER_CLS(
             top_k=top_k,
             global_num_experts=global_num_experts,
             eplb_state=eplb_state,
