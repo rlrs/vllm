@@ -353,3 +353,47 @@ def test_sparse_not_supported(mock_vllm_config):
         RocmPlatform.get_attn_backend_cls(
             selected_backend=None, attn_selector_config=attn_selector_config
         )
+
+
+@pytest.mark.parametrize(
+    ("is_gfx90a", "expected_backends"),
+    [
+        (
+            True,
+            [
+                AttentionBackendEnum.ROCM_GFX90A_TRITON_MLA_SPARSE,
+                AttentionBackendEnum.ROCM_AITER_MLA_SPARSE,
+            ],
+        ),
+        (False, [AttentionBackendEnum.ROCM_AITER_MLA_SPARSE]),
+    ],
+)
+def test_sparse_mla_backend_priorities(is_gfx90a, expected_backends):
+    mock_aiter_module = MagicMock()
+
+    with (
+        patch.dict("sys.modules", {"vllm._aiter_ops": mock_aiter_module}),
+        patch("vllm.platforms.rocm.on_gfx90a", return_value=is_gfx90a),
+    ):
+        from vllm.platforms.rocm import _get_backend_priorities
+
+        assert (
+            _get_backend_priorities(
+                use_mla=True,
+                use_sparse=True,
+            )
+            == expected_backends
+        )
+
+
+def test_gfx90a_sparse_backend_rejects_other_gfx9(monkeypatch):
+    from vllm.platforms.interface import DeviceCapability
+    from vllm.v1.attention.backends.mla.rocm_gfx90a_triton_mla_sparse import (
+        ROCMGFX90ATritonMLASparseBackend,
+    )
+
+    monkeypatch.setattr(torch.version, "hip", "7.1")
+    with patch("vllm.platforms.rocm.on_gfx90a", return_value=False):
+        assert not ROCMGFX90ATritonMLASparseBackend.supports_compute_capability(
+            DeviceCapability(9, 0)
+        )

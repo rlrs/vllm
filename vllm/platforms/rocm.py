@@ -361,6 +361,11 @@ def _get_backend_priorities(
     from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
 
     if use_sparse:
+        if on_gfx90a():
+            return [
+                AttentionBackendEnum.ROCM_GFX90A_TRITON_MLA_SPARSE,
+                AttentionBackendEnum.ROCM_AITER_MLA_SPARSE,
+            ]
         return [AttentionBackendEnum.ROCM_AITER_MLA_SPARSE]
 
     if use_mla:
