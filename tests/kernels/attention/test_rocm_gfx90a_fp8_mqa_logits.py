@@ -65,6 +65,14 @@ def test_can_use_is_total_for_unsupported_inputs():
     assert not can_use_fp8_mqa_gfx90a(object(), *inputs[1:])
 
 
+@pytest.mark.parametrize(
+    ("num_queries", "expected"),
+    ((1, 1), (2, 2), (3, 2), (4, 4), (7, 4), (128, 4)),
+)
+def test_query_tile_selection(num_queries, expected):
+    assert mqa._select_block_m(num_queries) == expected
+
+
 def test_launch_allocates_only_reduced_logits(monkeypatch):
     inputs = make_fake_inputs()
     with FakeTensorMode():
@@ -85,7 +93,7 @@ def test_launch_allocates_only_reduced_logits(monkeypatch):
         device=inputs[0].device,
         dtype=torch.float32,
     )
-    kernel.__getitem__.assert_called_once_with((5, 2))
+    kernel.__getitem__.assert_called_once_with((5, 1))
     launch.assert_called_once()
 
 
@@ -163,7 +171,10 @@ def _is_gfx90a() -> bool:
 
 
 @pytest.mark.skipif(not _is_gfx90a(), reason="requires a gfx90a ROCm GPU")
-@pytest.mark.parametrize(("num_queries", "num_keys"), ((1, 65), (2, 257), (7, 257)))
+@pytest.mark.parametrize(
+    ("num_queries", "num_keys"),
+    ((1, 65), (2, 257), (3, 257), (4, 257), (7, 257)),
+)
 def test_kernel_matches_torch(num_queries, num_keys):
     torch.manual_seed(91 + num_queries)
     q = (

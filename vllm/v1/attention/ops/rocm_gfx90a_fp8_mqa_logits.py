@@ -16,7 +16,8 @@ from vllm.triton_utils import tl, triton
 
 _HEADS = 32
 _HEAD_DIM = 128
-_BLOCK_M = 2
+_BLOCK_M = 4
+_SMALL_BLOCK_M = 2
 _BLOCK_N = 64
 
 
@@ -138,6 +139,15 @@ def _fp8_mqa_logits_gfx90a_kernel(
 def _require(condition: bool, message: str) -> None:
     if not condition:
         raise ValueError(message)
+
+
+def _select_block_m(num_queries: int) -> int:
+    """Select the largest measured query-reuse tile without excess padding."""
+    if num_queries == 1:
+        return 1
+    if num_queries < _BLOCK_M:
+        return _SMALL_BLOCK_M
+    return _BLOCK_M
 
 
 def can_use_fp8_mqa_gfx90a(
@@ -283,7 +293,7 @@ def fp8_mqa_logits_gfx90a(
         device=q.device,
         dtype=torch.float32,
     )
-    block_m = 1 if num_queries == 1 else _BLOCK_M
+    block_m = _select_block_m(num_queries)
     grid = (
         triton.cdiv(num_keys, _BLOCK_N),
         triton.cdiv(num_queries, block_m),
