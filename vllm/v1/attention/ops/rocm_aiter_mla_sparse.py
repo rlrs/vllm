@@ -389,6 +389,7 @@ def rocm_fp8_paged_mqa_logits(
     block_tables: torch.Tensor,
     schedule_metadata: torch.Tensor,
     max_model_len: int,
+    max_context_len: int | None = None,
 ) -> torch.Tensor:
     """Compute FP8 MQA logits using paged KV-cache.
 
@@ -406,6 +407,9 @@ def rocm_fp8_paged_mqa_logits(
         schedule_metadata: Returned by `get_paged_mqa_logits_metadata`;
             used to distribute work across SMs.
         max_model_len: Maximum sequence length used to size the logits output.
+        max_context_len: CPU-side upper bound on the active context lengths.
+            The gfx90a fallback uses it to avoid launching work for the
+            inactive logits tail.
 
     Returns:
         Logits tensor of shape [B * next_n, max_model_len], dtype
@@ -430,6 +434,7 @@ def rocm_fp8_paged_mqa_logits(
             context_lens,
             block_tables,
             max_model_len,
+            max_context_len=max_context_len,
         )
         if gfx90a_logits is not None:
             return gfx90a_logits
@@ -841,6 +846,7 @@ def rocm_aiter_sparse_attn_indexer(
             decode_metadata.block_table,
             decode_metadata.schedule_metadata,
             max_model_len=max_model_len,
+            max_context_len=min(layer_attn_metadata.max_seq_len, max_model_len),
         )
 
         topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
