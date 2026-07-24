@@ -592,6 +592,22 @@ def rocm_fp8_mqa_logits(
 
     k_fp8, scale = kv
 
+    if _ON_GFX90A:
+        from vllm.v1.attention.ops.rocm_gfx90a_fp8_mqa_logits import (
+            try_fp8_mqa_logits_gfx90a,
+        )
+
+        gfx90a_logits = try_fp8_mqa_logits_gfx90a(
+            q,
+            k_fp8,
+            scale,
+            weights,
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+        )
+        if gfx90a_logits is not None:
+            return gfx90a_logits
+
     # Temporarily route gfx942 to the vendored ROCm/aiter#3257 workaround.
     # Remove this branch once vLLM bumps AITER to a version that includes
     # ROCm/aiter#3257.
