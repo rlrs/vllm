@@ -111,12 +111,11 @@ class KVBlockZeroer:
         Segments with different page sizes use separate launch metadata.
         """
         self.device = device
-        self._meta: tuple[torch.Tensor, int, int, int] | None = None
-        self._extra_metas: tuple[tuple[torch.Tensor, int, int, int], ...] = ()
+        self._metas: tuple[tuple[torch.Tensor, int, int, int], ...] = ()
 
         if runner_only_attn_layers is None:
             runner_only_attn_layers = set()
-        seen_ptrs: set[int] = set()
+        seen_segments: set[tuple[int, int]] = set()
         seg_addrs_by_page_size: dict[int, list[int]] = defaultdict(list)
 
         for group in attn_groups_iter:
@@ -140,16 +139,24 @@ class KVBlockZeroer:
                 kv = static_forward_context[layer_name].kv_cache
                 if not isinstance(kv, torch.Tensor):
                     continue
-                dp = kv.data_ptr()
-                if dp in seen_ptrs:
-                    continue
-                seen_ptrs.add(dp)
 
                 el = kv.element_size()
                 cur_bytes = kv.stride(block_dim) * el
                 assert cur_bytes % 4 == 0
                 kernel_block_el = cur_bytes // 4
                 cur_page_el = kernel_block_el * ratio
+
+                # Packed num-blocks-first KV views alias one physical block
+                # slab. Their data pointers include the layer offset, while
+                # stride(0) spans the complete physical block. Normalize those
+                # views to the backing allocation so the slab is zeroed once,
+                # rather than launching shifted writes from every layer view.
+                storage = kv.untyped_storage()
+                physical_span_bytes = kv.shape[block_dim] * cur_bytes
+                if block_dim == 0 and storage.nbytes() == physical_span_bytes:
+                    dp = storage.data_ptr()
+                else:
+                    dp = kv.data_ptr()
 
                 block_stride_bytes = cur_bytes
                 outer_dims = [
@@ -160,10 +167,14 @@ class KVBlockZeroer:
                 outer_strides = [kv.stride(d) * el for d in outer_dims]
                 for outer in iprod(*(range(kv.shape[d]) for d in outer_dims)):
                     off_bytes = sum(i * s for i, s in zip(outer, outer_strides))
-                    seg_addrs_by_page_size[cur_page_el].append(dp + off_bytes)
+                    seg_addr = dp + off_bytes
+                    segment = (seg_addr, cur_page_el)
+                    if segment in seen_segments:
+                        continue
+                    seen_segments.add(segment)
+                    seg_addrs_by_page_size[cur_page_el].append(seg_addr)
 
         if not seg_addrs_by_page_size:
-            self._meta = None
             return
 
         metas: list[tuple[torch.Tensor, int, int, int]] = []
@@ -177,19 +188,15 @@ class KVBlockZeroer:
                     len(seg_addrs),
                 )
             )
-        self._meta = metas[0]
-        self._extra_metas = tuple(metas[1:])
+        self._metas = tuple(metas)
 
     def zero_block_ids(self, block_ids: list[int]) -> None:
         """Zero the KV cache memory for the given block IDs."""
-        if not block_ids or self._meta is None:
+        if not block_ids or not self._metas:
             return
         n_blocks = len(block_ids)
         idx = async_tensor_h2d(block_ids, device=self.device, dtype=torch.int64)
-        for seg_addrs, page_size_el, blk_size, n_segs in (
-            self._meta,
-            *self._extra_metas,
-        ):
+        for seg_addrs, page_size_el, blk_size, n_segs in self._metas:
             grid = (n_blocks * n_segs * (page_size_el // blk_size),)
             _zero_kv_blocks_kernel[grid](
                 seg_addrs,
