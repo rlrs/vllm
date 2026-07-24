@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import time
+from unittest.mock import patch
 
 import multiprocess as mp
 import numpy as np
@@ -12,6 +14,12 @@ import torch.distributed
 import vllm.envs as envs
 from tests.utils import ensure_current_vllm_config
 from vllm.distributed.communication_op import tensor_model_parallel_all_reduce  # noqa
+from vllm.distributed.device_communicators.base_device_communicator import (
+    DeviceCommunicatorBase,
+)
+from vllm.distributed.device_communicators.cuda_communicator import (
+    _ROCM_PROCESS_GROUP_CUDAGRAPH_UNSAFE,
+)
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.distributed.device_communicators.pynccl_wrapper import NCCLLibrary
 from vllm.distributed.parallel_state import (
@@ -21,6 +29,7 @@ from vllm.distributed.parallel_state import (
     graph_capture,
     init_distributed_environment,
 )
+from vllm.platforms import current_platform
 from vllm.utils.system_utils import update_environment_variables
 
 mp.set_start_method("spawn", force=True)
@@ -208,6 +217,7 @@ def cuda_communicator_all_gather_dim_worker_fn():
     tp_group = get_tp_group()
     comm = tp_group.device_communicator
     assert comm is not None
+    assert comm.pynccl_comm is not None
 
     rank = tp_group.rank_in_group
     world_size = tp_group.world_size
@@ -234,7 +244,17 @@ def cuda_communicator_all_gather_dim_worker_fn():
             dim=dim,
         )
 
-        result = comm.all_gather(tensor, dim=dim)
+        if current_platform.is_rocm():
+            with patch.object(
+                comm.pynccl_comm,
+                "all_gather",
+                side_effect=AssertionError(
+                    "ROCm eager all-gather must retain the ProcessGroup path"
+                ),
+            ):
+                result = comm.all_gather(tensor, dim=dim)
+        else:
+            result = comm.all_gather(tensor, dim=dim)
         torch.accelerator.synchronize()
         torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-8)
 
@@ -244,6 +264,100 @@ def cuda_communicator_all_gather_dim_worker_fn():
 )
 def test_cuda_communicator_all_gather_dim_not_zero():
     distributed_run(cuda_communicator_all_gather_dim_worker_fn, 2)
+
+
+@worker_fn_wrapper
+def cuda_communicator_all_gather_cudagraph_worker_fn():
+    with ensure_current_vllm_config():
+        ensure_model_parallel_initialized(2, 1)
+
+    tp_group = get_tp_group()
+    comm = tp_group.device_communicator
+    assert comm is not None
+    assert comm.pynccl_comm is not None
+
+    rank = tp_group.rank_in_group
+    world_size = tp_group.world_size
+    device = tp_group.device
+
+    tensor = torch.full((16,), rank + 1, dtype=torch.float32, device=device)
+    output = torch.empty(tensor.numel() * world_size, dtype=tensor.dtype, device=device)
+    comm.pynccl_comm.all_gather(output, tensor)
+    torch.accelerator.synchronize()
+
+    with (
+        patch.object(comm, "pynccl_comm", None),
+        graph_capture(device=device),
+        pytest.raises(
+            RuntimeError,
+            match="ROCm graph capture on HIP < 7.2.1 requires PyNccl all-gather",
+        ),
+    ):
+        tp_group.all_gather(tensor, dim=0)
+
+    with (
+        patch.object(
+            DeviceCommunicatorBase,
+            "all_gather",
+            side_effect=AssertionError(
+                "ROCm graph capture must not use ProcessGroupNCCL all_gather"
+            ),
+        ),
+        graph_capture(device=device),
+    ):
+        tp_group.all_gather(tensor, dim=0)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = tp_group.all_gather(tensor, dim=0)
+            time.sleep(0.2)
+
+    with patch.object(
+        DeviceCommunicatorBase,
+        "all_gather",
+        side_effect=AssertionError(
+            "Raw ROCm graph capture must not use ProcessGroupNCCL all_gather"
+        ),
+    ):
+        raw_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(raw_graph):
+            raw_result = tp_group.all_gather(tensor, dim=0)
+
+    tensor.fill_(rank + 3)
+    graph.replay()
+    raw_graph.replay()
+    torch.accelerator.synchronize()
+
+    expected = torch.cat(
+        [
+            torch.full((16,), r + 3, dtype=torch.float32, device=device)
+            for r in range(world_size)
+        ]
+    )
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    torch.testing.assert_close(raw_result, expected, rtol=0, atol=0)
+
+    with patch.object(
+        comm.pynccl_comm,
+        "all_gather",
+        side_effect=AssertionError(
+            "ROCm eager all-gather must retain the ProcessGroup path"
+        ),
+    ):
+        eager_result = tp_group.all_gather(tensor, dim=0)
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(eager_result, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_rocm() or not _ROCM_PROCESS_GROUP_CUDAGRAPH_UNSAFE,
+    reason="Requires a ROCm runtime affected by the ProcessGroup graph-capture bug",
+)
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 2, reason="Need at least 2 GPUs to run the test."
+)
+def test_cuda_communicator_all_gather_with_cudagraph():
+    distributed_run(cuda_communicator_all_gather_cudagraph_worker_fn, 2)
 
 
 @worker_fn_wrapper

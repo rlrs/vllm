@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from contextlib import contextmanager
+
 import torch
+from packaging import version
 from torch.distributed import ProcessGroup
 
 import vllm.envs as envs
@@ -24,6 +27,25 @@ from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
 
 logger = init_logger(__name__)
+
+_ROCM_PROCESS_GROUP_CUDAGRAPH_UNSAFE = torch.version.hip is not None and version.parse(
+    torch.version.hip
+) < version.parse("7.2.1")
+_cudagraph_capture_depth = 0
+
+
+@contextmanager
+def _rocm_process_group_graph_capture():
+    if not _ROCM_PROCESS_GROUP_CUDAGRAPH_UNSAFE:
+        yield
+        return
+
+    global _cudagraph_capture_depth
+    _cudagraph_capture_depth += 1
+    try:
+        yield
+    finally:
+        _cudagraph_capture_depth -= 1
 
 
 class CudaCommunicator(DeviceCommunicatorBase):
@@ -348,16 +370,29 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if dim == 0 and should_nccl_symm_mem_ag_rs():
             return self._all_gather_symm_mem(input_.contiguous())
 
-        pynccl_comm = self.pynccl_comm
-        if pynccl_comm is None or pynccl_comm.disabled:
-            return super().all_gather(input_, dim)
-
         # On ROCm, the base-class all_gather (all_gather_into_tensor) is faster
         # than the manual pynccl + torch.empty + movedim + reshape path below,
         # which adds a per-call output allocation and (for dim != 0) an extra
         # copy on every step. This is on the hot path for TP forward passes, so
         # keep ROCm on the base-class collective to avoid a decode regression.
-        if current_platform.is_rocm():
+        #
+        # HIP runtimes before 7.2.1 can reject the watchdog's event query while
+        # another thread is capturing. Avoid ProcessGroup work throughout
+        # vLLM's capture window, including warmups immediately before capture.
+        # Eager execution retains the faster ProcessGroup path.
+        use_pynccl_for_rocm_capture = _ROCM_PROCESS_GROUP_CUDAGRAPH_UNSAFE and (
+            _cudagraph_capture_depth > 0 or torch.cuda.is_current_stream_capturing()
+        )
+
+        pynccl_comm = self.pynccl_comm
+        if pynccl_comm is None or pynccl_comm.disabled:
+            if use_pynccl_for_rocm_capture:
+                raise RuntimeError(
+                    "ROCm graph capture on HIP < 7.2.1 requires PyNccl all-gather"
+                )
+            return super().all_gather(input_, dim)
+
+        if current_platform.is_rocm() and not use_pynccl_for_rocm_capture:
             return super().all_gather(input_, dim)
 
         input_size = input_.size()

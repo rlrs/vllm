@@ -1447,7 +1447,15 @@ def graph_capture(
     context = graph_capture_context or GraphCaptureContext(
         torch.cuda.Stream(device=device)
     )
-    with get_tp_group().graph_capture(context), get_pp_group().graph_capture(context):
+    from vllm.distributed.device_communicators.cuda_communicator import (
+        _rocm_process_group_graph_capture,
+    )
+
+    with (
+        _rocm_process_group_graph_capture(),
+        get_tp_group().graph_capture(context),
+        get_pp_group().graph_capture(context),
+    ):
         yield context
 
 
