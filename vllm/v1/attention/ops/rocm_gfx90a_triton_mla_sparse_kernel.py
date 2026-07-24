@@ -34,6 +34,7 @@ _GFX90A_FINAL_NUM_STAGES = 1
 _GFX90A_SPLIT_BLOCK_N = 32
 _GFX90A_SPLIT_NUM_WARPS = 4
 _GFX90A_SPLIT_NUM_STAGES = 1
+_GFX90A_ACTIVE_TOPK_BUCKETS = (16, 32, 64, 128, 256, 512, 1024, 2048)
 
 
 @functools.cache
@@ -47,6 +48,33 @@ def _require_gfx90a(device_index: int) -> None:
             "ROCm Triton sparse MLA is validated only on gfx90a; "
             f"device {device_index} reports {architecture or 'unknown'}"
         )
+
+
+def _gfx90a_active_topk_bucket(
+    index_topk: int,
+    max_num_selected: int | None,
+) -> int:
+    """Return a proven selected-slot bound or fail closed to the full top-k."""
+    if (
+        type(max_num_selected) is not int
+        or max_num_selected < 0
+        or max_num_selected > index_topk
+    ):
+        return index_topk
+    for bucket in _GFX90A_ACTIVE_TOPK_BUCKETS:
+        if max_num_selected <= bucket <= index_topk:
+            return bucket
+    return index_topk
+
+
+def _gfx90a_kernel_topk(
+    index_topk: int,
+    max_num_selected: int | None,
+    num_kv_splits: int,
+) -> int:
+    if num_kv_splits != 1:
+        return index_topk
+    return _gfx90a_active_topk_bucket(index_topk, max_num_selected)
 
 
 @triton.jit
@@ -221,8 +249,13 @@ def rocm_gfx90a_triton_mla_sparse_attention(
     sm_scale: float,
     num_kv_splits: int | None = None,
     sm_count: int | None = None,
+    max_num_selected: int | None = None,
 ) -> torch.Tensor:
-    """Run the sparse MLA kernel only for its validated gfx90a contract."""
+    """Run the sparse MLA kernel only for its validated gfx90a contract.
+
+    ``max_num_selected`` may bound the compact valid prefix of every indices
+    row. Invalid or unproven bounds fail closed to the full indices width.
+    """
     if q.device.type != "cuda":
         raise ValueError("gfx90a sparse MLA inputs must be on a ROCm GPU")
     device_index = q.device.index
@@ -281,6 +314,12 @@ def rocm_gfx90a_triton_mla_sparse_attention(
             "num_kv_splits must be a positive divisor of topk; "
             f"got num_kv_splits={num_kv_splits}, topk={index_topk}"
         )
+
+    kernel_topk = _gfx90a_kernel_topk(
+        index_topk,
+        max_num_selected,
+        num_kv_splits,
+    )
 
     out = torch.empty(
         (num_tokens, num_heads_q, _BLOCK_DV),
@@ -356,7 +395,7 @@ def rocm_gfx90a_triton_mla_sparse_attention(
         stride_indices_token=indices.stride(0),
         stride_indices_head=indices.stride(1),
         sm_scale=sm_scale * LOG2E,
-        index_topk=index_topk,
+        index_topk=kernel_topk,
         kv_group_num=kv_group_num,
         BLOCK_H=_BLOCK_H,
         BLOCK_N=_GFX90A_FINAL_BLOCK_N,

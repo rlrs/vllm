@@ -6,7 +6,9 @@ from typing import ClassVar
 
 import torch
 
+from vllm.config import CUDAGraphMode
 from vllm.config.cache import CacheDType
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.platform_utils import num_compute_units
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport
@@ -88,12 +90,19 @@ class ROCMGFX90ATritonMLASparseImpl(XPUMLASparseImpl):
             kv_c_and_k_pe_cache.shape[-1],
         )
         topk_indices = topk_indices.view(num_tokens, 1, -1)
+        max_num_selected = None
+        if (
+            is_forward_context_available()
+            and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
+        ):
+            max_num_selected = attn_metadata.max_seq_len
         output = rocm_gfx90a_triton_mla_sparse_attention(
             q,
             kv_c_and_k_pe_cache,
             topk_indices,
             sm_scale=self.softmax_scale,
             sm_count=self._cu_count,
+            max_num_selected=max_num_selected,
         )
         return output[:, : self.num_heads, :]
 
