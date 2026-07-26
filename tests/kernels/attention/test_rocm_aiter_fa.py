@@ -15,7 +15,7 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import on_mi3xx
+from vllm.platforms.rocm import get_cdna_version, on_gfx90a, on_mi3xx
 from vllm.utils.torch_utils import set_random_seed
 
 pytestmark = pytest.mark.skipif(
@@ -300,7 +300,12 @@ def test_aiter_mha_backend_contract():
         "fp8_e4m3",
         "fp8_e5m2",
     ]
-    assert AiterFlashAttentionBackend.get_supported_kernel_block_sizes() == [16, 32]
+    # gfx90a additionally advertises 2048-token pages for paged batch prefill.
+    expected_block_sizes = [16, 32, 2048] if on_gfx90a() else [16, 32]
+    assert (
+        AiterFlashAttentionBackend.get_supported_kernel_block_sizes()
+        == expected_block_sizes
+    )
     assert AiterFlashAttentionBackend.get_supported_head_sizes() == [64, 128, 256]
     assert AiterFlashAttentionBackend.supports_attn_type(AttentionType.DECODER)
     assert not AiterFlashAttentionBackend.supports_attn_type(AttentionType.ENCODER)
@@ -330,10 +335,9 @@ def test_aiter_mha_backend_supports_compute_capability_matches_mi3xx_probe():
     from vllm.platforms.interface import DeviceCapability
     from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
 
-    assert (
-        AiterFlashAttentionBackend.supports_compute_capability(DeviceCapability(0, 0))
-        is on_mi3xx()
-    )
+    assert AiterFlashAttentionBackend.supports_compute_capability(
+        DeviceCapability(0, 0)
+    ) is (on_gfx90a() or get_cdna_version() > 2)
 
 
 # Env and platform gate tests ---------------------------------------------
