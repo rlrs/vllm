@@ -252,3 +252,49 @@ def test_gfx90a_fused_relu2_supports_only_measured_layout() -> None:
     assert not can_use_fused_relu2(output, input.float())
     assert not can_use_fused_relu2(output, input[::2])
     assert not can_use_fused_relu2(output, input[: _MIN_RELU2_ELEMENTS - 1])
+
+
+@pytest.mark.skipif(not _ON_GFX90A, reason="Requires AMD gfx90a")
+@torch.inference_mode()
+def test_gfx90a_ep_fused_relu2_uses_local_assignment() -> None:
+    from vllm.model_executor.layers.fused_moe.rocm_gfx90a_activation import (
+        can_use_ep_fused_relu2,
+        ep_fused_relu2,
+    )
+
+    rows, width = 11264, 2688
+    input = torch.randn(rows, width, dtype=torch.bfloat16, device="cuda")
+    original = input.clone()
+    output = torch.zeros_like(input)
+    sorted_token_ids = torch.tensor(
+        [1, 3, rows, rows, 5, 7, rows, rows],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    expert_ids = torch.tensor([0, -1], dtype=torch.int32, device="cuda")
+    num_tokens_post_padded = torch.tensor([8], dtype=torch.int32, device="cuda")
+
+    assert can_use_ep_fused_relu2(
+        output,
+        input,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        block_size_m=4,
+    )
+    ep_fused_relu2(
+        output,
+        input,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        block_size_m=4,
+    )
+
+    for row in (1, 3):
+        expected = torch.relu(original[row])
+        torch.testing.assert_close(input[row], expected, rtol=0, atol=0)
+        torch.testing.assert_close(output[row], expected.square(), rtol=0, atol=0)
+    for row in (5, 7):
+        torch.testing.assert_close(input[row], original[row], rtol=0, atol=0)
+        assert torch.count_nonzero(output[row]) == 0
