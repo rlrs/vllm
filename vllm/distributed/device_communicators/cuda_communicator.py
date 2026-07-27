@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import Any
 
 import torch
 from torch.distributed import ProcessGroup
@@ -21,6 +22,25 @@ from ..utils import StatelessProcessGroup
 from .base_device_communicator import DeviceCommunicatorBase
 
 logger = init_logger(__name__)
+
+_GFX90A_AITER_AR_MIN_BYTES = 8 * 1024
+_GFX90A_AITER_AR_MAX_BYTES = 8 * 1024 * 1024
+
+
+def should_use_gfx90a_aiter_allreduce(
+    world_size: int,
+    inp: torch.Tensor,
+) -> bool:
+    """Whether an input is in the validated gfx90a AITER all-reduce window."""
+    message_bytes = inp.numel() * inp.element_size()
+    return (
+        world_size == 8
+        and inp.dtype == torch.bfloat16
+        and inp.is_contiguous()
+        and _GFX90A_AITER_AR_MIN_BYTES
+        <= message_bytes
+        <= _GFX90A_AITER_AR_MAX_BYTES
+    )
 
 
 class CudaCommunicator(DeviceCommunicatorBase):
@@ -47,16 +67,27 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_custom_allreduce = False
             use_torch_symm_mem = False
             use_flashinfer_allreduce = False
+            use_aiter_allreduce = False
         else:
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
 
             use_custom_allreduce = _ENABLE_CUSTOM_ALL_REDUCE
             use_torch_symm_mem = envs.VLLM_ALLREDUCE_USE_SYMM_MEM
             use_flashinfer_allreduce = envs.VLLM_ALLREDUCE_USE_FLASHINFER
+            from vllm.platforms.rocm import on_gfx90a
+
+            use_aiter_allreduce = (
+                use_custom_allreduce
+                and current_platform.is_rocm()
+                and on_gfx90a()
+                and envs.VLLM_ROCM_USE_AITER
+                and envs.VLLM_ROCM_USE_AITER_CUSTOM_AR
+            )
 
         self.use_custom_allreduce = use_custom_allreduce
         self.use_torch_symm_mem = use_torch_symm_mem
         self.use_flashinfer_allreduce = use_flashinfer_allreduce
+        self.use_aiter_allreduce = use_aiter_allreduce
 
         # lazy import to avoid documentation build error
         from vllm.distributed.device_communicators.custom_all_reduce import (
@@ -84,6 +115,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.qr_comm: QuickAllReduce | None = None
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
+        self.aiter_ar_comm: Any | None = None
 
         if use_torch_symm_mem and current_platform.is_cuda():
             self.symm_mem_comm = SymmMemCommunicator(
@@ -97,7 +129,19 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 device=self.device,
             )
 
-        if use_custom_allreduce and self.world_size > 1:
+        if self.use_aiter_allreduce and self.world_size > 1:
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            rocm_aiter_ops.initialize_aiter_allreduce(self.cpu_group, self.device)
+            self.aiter_ar_comm = rocm_aiter_ops.get_aiter_allreduce()
+            if self.aiter_ar_comm is None:
+                raise RuntimeError("AITER custom all-reduce failed to initialize")
+
+        if (
+            use_custom_allreduce
+            and self.aiter_ar_comm is None
+            and self.world_size > 1
+        ):
             # Initialize a custom fast all-reduce implementation.
             self.ca_comm = CustomAllreduce(
                 group=self.cpu_group,
@@ -202,6 +246,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "NCCL_SYMM_MEM",
             "QUICK_REDUCE",
             "FLASHINFER",
+            "AITER_CUSTOM",
             "CUSTOM",
             "SYMM_MEM",
             "PYNCCL",
@@ -235,6 +280,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("QUICK_REDUCE")
         if self.fi_ar_comm is not None and not self.fi_ar_comm.disabled:
             enabled_ar_backends.append("FLASHINFER")
+        if self.aiter_ar_comm is not None and not self.aiter_ar_comm.disabled:
+            enabled_ar_backends.append("AITER_CUSTOM")
         if self.ca_comm is not None and not self.ca_comm.disabled:
             enabled_ar_backends.append("CUSTOM")
         if self.symm_mem_comm is not None and not self.symm_mem_comm.disabled:
@@ -278,6 +325,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and fi_ar_comm.should_use_fi_ar(input_)
         ):
             out = fi_ar_comm.all_reduce(input_)
+            assert out is not None
+            return out
+        aiter_ar_comm = self.aiter_ar_comm
+        if (
+            aiter_ar_comm is not None
+            and not aiter_ar_comm.disabled
+            and should_use_gfx90a_aiter_allreduce(self.world_size, input_)
+            and aiter_ar_comm.should_custom_ar(input_)
+        ):
+            out = aiter_ar_comm.custom_all_reduce(input_, use_new=False)
             assert out is not None
             return out
         ca_comm = self.ca_comm
@@ -419,6 +476,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.fi_ar_comm is not None:
             self.fi_ar_comm.destroy()
             self.fi_ar_comm = None
+        if self.aiter_ar_comm is not None:
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            rocm_aiter_ops.destroy_aiter_allreduce()
+            self.aiter_ar_comm = None
         if self.all2all_manager is not None:
             self.all2all_manager.destroy()
             self.all2all_manager = None  # type: ignore[assignment]
