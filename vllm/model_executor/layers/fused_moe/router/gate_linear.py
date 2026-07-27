@@ -7,11 +7,22 @@ import vllm._custom_ops as ops
 from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import (
+    ReplicatedLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
+
+
+class Gfx90aRouterLinearMethod(UnquantizedLinearMethod):
+    """Keep a checkpoint-exact BF16 copy for large router batches."""
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        layer.weight_bf16.copy_(layer.weight)
 
 
 @PluggableLayer.register("gate_linear")
@@ -24,8 +35,9 @@ class GateLinear(ReplicatedLinear):
     3. fp32 specialized kernel  (SM90+, bf16/fp32 in, fp32 out, M<=32,
        (H, E) in {(3072, 256), (6144, 128), (6144, 256)})
     4. experimental bf16x3 CuteDSL kernel (opt-in, SM100, bf16 in, fp32 weight)
-    5. cuBLAS bf16×bf16→fp32 (SM90+ + bf16 weight + fp32 out_dtype)
-    6. F.linear via ReplicatedLinear (ultimate fallback)
+    5. AITER bf16×bf16→fp32 (gfx90a, H=4096, E=512, large batches)
+    6. cuBLAS bf16×bf16→fp32 (SM90+ + bf16 weight + fp32 out_dtype)
+    7. F.linear via ReplicatedLinear (ultimate fallback)
 
     The ``out_dtype`` attribute is mutable and can be set after init
     (e.g. when the required dtype depends on the expert quantization
@@ -76,6 +88,31 @@ class GateLinear(ReplicatedLinear):
             prefix=prefix,
         )
         self.out_dtype = out_dtype
+        self.allow_gfx90a_router_gemm = False
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx90a
+
+            self.allow_gfx90a_router_gemm = (
+                on_gfx90a()
+                and not bias
+                and force_fp32_compute
+                and input_size == 4096
+                and output_size == 512
+                and self.weight.dtype == torch.float32
+                and out_dtype == torch.float32
+            )
+        if self.allow_gfx90a_router_gemm:
+            from vllm.model_executor.layers.fused_moe.router import (
+                rocm_gfx90a_router_gemm,
+            )
+
+            rocm_gfx90a_router_gemm.register_gfx90a_router_gemm()
+            self.register_buffer(
+                "weight_bf16",
+                torch.empty_like(self.weight, dtype=torch.bfloat16),
+                persistent=False,
+            )
+            self.quant_method = Gfx90aRouterLinearMethod()
 
         # DSV3 specialized kernel eligibility (SM90+, exact dims)
         self.allow_specialized_router_gemm = can_use_specialized_kernels
@@ -207,12 +244,26 @@ class GateLinear(ReplicatedLinear):
             output = bf16x3_router_gemm(x, self.weight)
             return output, None
 
-        # Tier 5: cuBLAS bf16→fp32
+        # Tier 5: gfx90a AITER bf16→fp32
+        if (
+            self.allow_gfx90a_router_gemm
+            and x.dtype == torch.bfloat16
+            and x.ndim == 2
+            and x.is_contiguous()
+        ):
+            output = torch.ops.vllm.gfx90a_router_gemm_dispatch(
+                x,
+                self.weight,
+                self.weight_bf16,
+            )
+            return output, None
+
+        # Tier 6: cuBLAS bf16→fp32
         if self.allow_cublas_router_gemm and x.dtype == torch.bfloat16:
             output = torch.mm(x, self.weight.T, out_dtype=torch.float32)
             return output, None
 
-        # Tier 6: F.linear (ReplicatedLinear)
+        # Tier 7: F.linear (ReplicatedLinear)
         if self.out_dtype is not None and x.dtype != self.weight.dtype:
             x = x.to(self.weight.dtype)
         output, output_bias = super().forward(x)
