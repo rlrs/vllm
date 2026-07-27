@@ -5,11 +5,10 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from vllm.distributed.eplb.eplb_state import EplbLayerState
-from vllm.model_executor.models.llama4 import Llama4MoE
 
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     eplb_map_to_physical_and_record,
@@ -20,6 +19,7 @@ from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
 from vllm.model_executor.layers.fused_moe.router.router_factory import (
     create_fused_moe_router,
 )
+from vllm.model_executor.models.llama4 import Llama4MoE
 from vllm.platforms import current_platform
 
 
