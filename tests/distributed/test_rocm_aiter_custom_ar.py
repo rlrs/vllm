@@ -8,6 +8,9 @@ import torch.distributed as dist
 
 from vllm._aiter_ops import is_aiter_found, rocm_aiter_ops
 from vllm.distributed.communication_op import tensor_model_parallel_all_reduce  # noqa
+from vllm.distributed.device_communicators.aiter_custom_all_reduce import (
+    should_use_gfx90a_legacy_allreduce,
+)
 from vllm.distributed.parallel_state import get_tp_group, graph_capture
 from vllm.envs import disable_envs_cache
 from vllm.platforms import current_platform
@@ -31,6 +34,35 @@ test_cases = [
     ((128, 8192), torch.float16),
     ((128, 8192), torch.bfloat16),
 ]
+
+
+@pytest.mark.parametrize("elements", [4096, 32768, 4_194_304])
+def test_gfx90a_legacy_allreduce_accepts_valid_tp8_bf16_sizes(elements):
+    inp = torch.empty(elements, dtype=torch.bfloat16)
+
+    assert should_use_gfx90a_legacy_allreduce(8, inp)
+
+
+@pytest.mark.parametrize("elements", [4095, 4_194_305])
+def test_gfx90a_legacy_allreduce_rejects_other_sizes(elements):
+    inp = torch.empty(elements, dtype=torch.bfloat16)
+
+    assert not should_use_gfx90a_legacy_allreduce(8, inp)
+
+
+def test_gfx90a_legacy_allreduce_rejects_other_inputs():
+    assert not should_use_gfx90a_legacy_allreduce(
+        4,
+        torch.empty(4096, dtype=torch.bfloat16),
+    )
+    assert not should_use_gfx90a_legacy_allreduce(
+        8,
+        torch.empty(4096, dtype=torch.float16),
+    )
+    assert not should_use_gfx90a_legacy_allreduce(
+        8,
+        torch.empty((4096, 2), dtype=torch.bfloat16)[:, 0],
+    )
 
 
 def _configure_aiter_custom_ar_env(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -222,6 +222,21 @@ def if_aiter_attention_supported(func: Callable) -> Callable:
     return wrapper
 
 
+def if_aiter_allreduce_supported(func: Callable) -> Callable:
+    """Allow custom all-reduce on gfx90a and the existing CDNA3+ targets."""
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        if current_platform.is_rocm() and IS_AITER_FOUND:
+            from vllm.platforms.rocm import get_cdna_version, on_gfx90a
+
+            if on_gfx90a() or get_cdna_version() > 2:
+                return func(*args, **kwargs)
+        return None
+
+    return wrapper
+
+
 def _rocm_aiter_fused_moe_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1917,7 +1932,7 @@ class rocm_aiter_ops:
         return cls._AITER_ENABLED and cls._MHA_ENABLED
 
     @classmethod
-    @if_aiter_supported
+    @if_aiter_allreduce_supported
     def is_custom_all_reduce_enabled(cls) -> bool:
         return cls._AITER_ENABLED and cls._CUSTOM_ALL_REDUCE_ENABLED
 

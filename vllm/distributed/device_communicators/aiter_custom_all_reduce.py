@@ -15,6 +15,23 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+_GFX90A_LEGACY_AR_MIN_BYTES = 8 * 1024
+_GFX90A_LEGACY_AR_MAX_BYTES = 8 * 1024 * 1024
+
+
+def should_use_gfx90a_legacy_allreduce(
+    world_size: int,
+    inp: torch.Tensor,
+) -> bool:
+    """Return whether the validated gfx90a legacy kernel supports the input."""
+    message_bytes = inp.numel() * inp.element_size()
+    return (
+        world_size == 8
+        and inp.dtype == torch.bfloat16
+        and inp.is_contiguous()
+        and _GFX90A_LEGACY_AR_MIN_BYTES <= message_bytes <= _GFX90A_LEGACY_AR_MAX_BYTES
+    )
+
 
 class AiterCustomAllreduce:
     # Default IPC buffer size for AITER's CustomAllreduce.
@@ -41,6 +58,10 @@ class AiterCustomAllreduce:
             max_size = self.MAX_SIZE
 
         self._impl = _AiterCustomAllreduce(group, device, max_size=max_size)
+        from vllm.platforms.rocm import on_gfx90a
+
+        self.world_size = torch.distributed.get_world_size(group)
+        self._use_gfx90a_legacy = on_gfx90a() and self.world_size == 8
 
     @property
     def aiter_ca(self):
@@ -54,7 +75,10 @@ class AiterCustomAllreduce:
         return self._impl.should_custom_ar(inp)
 
     def custom_all_reduce(self, inp: torch.Tensor) -> torch.Tensor | None:
-        return self._impl.custom_all_reduce(inp)
+        use_legacy = self._use_gfx90a_legacy and (
+            should_use_gfx90a_legacy_allreduce(self.world_size, inp)
+        )
+        return self._impl.custom_all_reduce(inp, use_new=not use_legacy)
 
     def capture(self):
         return self._impl.capture()
