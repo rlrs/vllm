@@ -53,6 +53,12 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 
+_ON_GFX90A = False
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import on_gfx90a
+
+    _ON_GFX90A = on_gfx90a()
+
 
 class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     """Triton-based fused MoE expert implementation."""
@@ -158,6 +164,23 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         input: torch.Tensor,
         **kwargs,
     ) -> None:
+        if _ON_GFX90A and activation == MoEActivation.RELU2_NO_MUL:
+            from vllm.model_executor.layers.fused_moe.rocm_gfx90a_activation import (
+                can_use_ep_fused_relu2,
+                ep_fused_relu2,
+            )
+
+            assignment = (
+                kwargs.get("sorted_token_ids"),
+                kwargs.get("expert_ids"),
+                kwargs.get("num_tokens_post_padded"),
+                kwargs.get("block_size_m"),
+            )
+            has_assignment = all(value is not None for value in assignment)
+            if has_assignment and can_use_ep_fused_relu2(output, input, *assignment):
+                ep_fused_relu2(output, input, *assignment)
+                return
+
         gemm1_clamp_limit = self.quant_config.gemm1_clamp_limit
         if activation == MoEActivation.SILU and gemm1_clamp_limit is not None:
             swiglu_limit_func(output, input, float(gemm1_clamp_limit))
@@ -304,6 +327,12 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 use_int8_w8a16=self.quant_config.use_int8_w8a16,
                 use_int4_w4a16=self.quant_config.use_int4_w4a16,
                 block_shape=self.block_shape,
+                ignore_invalid_experts=(
+                    _ON_GFX90A
+                    and expert_map is not None
+                    and activation == MoEActivation.RELU2_NO_MUL
+                    and self._lora_context is None
+                ),
             )
         )
 
@@ -446,8 +475,24 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 quant_dtype=current_platform.fp8_dtype(),
             )
         else:
+            activation_kwargs = {}
+            if (
+                _ON_GFX90A
+                and expert_map is not None
+                and activation == MoEActivation.RELU2_NO_MUL
+                and self._lora_context is None
+            ):
+                activation_kwargs = {
+                    "sorted_token_ids": sorted_token_ids,
+                    "expert_ids": expert_ids,
+                    "num_tokens_post_padded": num_tokens_post_padded,
+                    "block_size_m": config["BLOCK_SIZE_M"],
+                }
             self.activation(
-                activation, intermediate_cache2, intermediate_cache1.view(-1, N)
+                activation,
+                intermediate_cache2,
+                intermediate_cache1.view(-1, N),
+                **activation_kwargs,
             )
 
             qintermediate_cache2, a2q_scale = moe_kernel_quantize_input(
