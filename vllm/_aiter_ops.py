@@ -2549,8 +2549,14 @@ class rocm_aiter_ops:
             v_out=None,
             return_kv=True,
             use_shuffle_layout=use_shuffle_layout,
-            block_size=key_cache.shape[1],
-            x=16 // key_cache.element_size(),
+            block_size=(
+                key_cache.shape[3] if use_shuffle_layout else key_cache.shape[1]
+            ),
+            x=(
+                key_cache.shape[-1]
+                if use_shuffle_layout
+                else 16 // key_cache.element_size()
+            ),
             rotary_dim=kernel_rotary_dim,
         )
 

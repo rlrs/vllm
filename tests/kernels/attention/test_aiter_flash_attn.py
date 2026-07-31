@@ -15,7 +15,11 @@ if current_platform.is_rocm():
     if is_aiter_found_and_supported():
         import aiter
 
-        from vllm.v1.attention.backends.rocm_aiter_fa import cp_mha_gather_cache
+        from vllm.v1.attention.backends.rocm_aiter_fa import (
+            _get_shuffle_kv_cache_views,
+            cp_mha_gather_cache,
+            reshape_and_cache_shuffle_triton,
+        )
 
 NUM_HEADS = [(4, 4), (8, 2)]
 HEAD_SIZES = [128, 256]
@@ -25,6 +29,172 @@ QDTYPES = [None]
 # one value large enough to test overflow in index calculation.
 # one value small enough to test the schema op check
 NUM_BLOCKS = [32768, 2048]
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="Only ROCm is supported")
+def test_shuffle_kv_cache_views_are_disjoint_and_zero_copy() -> None:
+    num_blocks, num_heads, block_size, head_size = 3, 2, 16, 128
+    block_elements = 2 * num_heads * block_size * head_size
+    padded_block_elements = block_elements + 64
+    storage = torch.zeros(
+        num_blocks * padded_block_elements,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    kv_cache = storage.as_strided(
+        (num_blocks, num_heads, block_size, 2 * head_size),
+        (
+            padded_block_elements,
+            block_size * 2 * head_size,
+            2 * head_size,
+            1,
+        ),
+    )
+
+    key_cache, value_cache = _get_shuffle_kv_cache_views(kv_cache, head_size)
+
+    assert key_cache.shape == (num_blocks, num_heads, 16, block_size, 8)
+    assert value_cache.shape == (num_blocks, num_heads, 2, head_size, 8)
+    assert key_cache.stride(0) == padded_block_elements
+    assert value_cache.stride(0) == padded_block_elements
+    storage_ptr = storage.untyped_storage().data_ptr()
+    assert key_cache.untyped_storage().data_ptr() == storage_ptr
+    assert value_cache.untyped_storage().data_ptr() == storage_ptr
+
+    key_cache.fill_(1)
+    value_cache.fill_(2)
+    for block in range(num_blocks):
+        packed_block = kv_cache[block].reshape(-1)
+        torch.testing.assert_close(
+            packed_block[: block_elements // 2],
+            torch.ones_like(packed_block[: block_elements // 2]),
+        )
+        torch.testing.assert_close(
+            packed_block[block_elements // 2 :],
+            torch.full_like(packed_block[block_elements // 2 :], 2),
+        )
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="Only ROCm is supported")
+def test_shuffle_kv_cache_update_and_gather_with_packed_storage() -> None:
+    torch.manual_seed(0)
+    num_blocks, num_heads, block_size, head_size = 3, 2, 16, 128
+    num_tokens = num_blocks * block_size
+    block_elements = 2 * num_heads * block_size * head_size
+    padded_block_elements = block_elements + 64
+    storage = torch.zeros(
+        num_blocks * padded_block_elements,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    kv_cache = storage.as_strided(
+        (num_blocks, num_heads, block_size, 2 * head_size),
+        (
+            padded_block_elements,
+            block_size * 2 * head_size,
+            2 * head_size,
+            1,
+        ),
+    )
+    key_cache, value_cache = _get_shuffle_kv_cache_views(kv_cache, head_size)
+
+    key = torch.arange(
+        num_tokens * num_heads * head_size,
+        dtype=torch.float32,
+        device="cuda",
+    ).reshape(num_tokens, num_heads, head_size)
+    key = ((key % 251 - 125) / 125).to(torch.bfloat16)
+    value = -key
+    slot_mapping = torch.arange(num_tokens, dtype=torch.int64, device="cuda")
+    scale = torch.ones(1, dtype=torch.float32, device="cuda")
+    reshape_and_cache_shuffle_triton(
+        key,
+        value,
+        key_cache,
+        value_cache,
+        slot_mapping,
+        "auto",
+        scale,
+        scale,
+    )
+
+    gathered_key = torch.empty_like(key)
+    gathered_value = torch.empty_like(value)
+    cp_mha_gather_cache(
+        key_cache=key_cache,
+        value_cache=value_cache,
+        key=gathered_key,
+        value=gathered_value,
+        block_tables=torch.arange(
+            num_blocks, dtype=torch.int32, device="cuda"
+        ).unsqueeze(0),
+        k_scales=scale,
+        v_scales=scale,
+        cu_seqlens_kv=torch.tensor([0, num_tokens], dtype=torch.int32, device="cuda"),
+        token_to_batch=torch.zeros(num_tokens, dtype=torch.int32, device="cuda"),
+        seq_starts=torch.zeros(1, dtype=torch.int32, device="cuda"),
+        dequant=False,
+        kv_cache_layout="SHUFFLE",
+        total_tokens=num_tokens,
+    )
+
+    torch.testing.assert_close(gathered_key, key)
+    torch.testing.assert_close(gathered_value, value)
+
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    num_query_heads = 8
+    query = torch.randn(
+        1,
+        num_query_heads,
+        head_size,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    output = torch.empty_like(query)
+    scale_factor = head_size**-0.5
+    rocm_aiter_ops.paged_attention_common(
+        Q=query,
+        K=key_cache,
+        V=value_cache,
+        tmp_out=torch.empty(
+            1,
+            num_query_heads,
+            1,
+            head_size,
+            dtype=query.dtype,
+            device=query.device,
+        ),
+        max_logits=torch.empty(
+            1, num_query_heads, 1, dtype=torch.float32, device=query.device
+        ),
+        exp_sums=torch.empty(
+            1, num_query_heads, 1, dtype=torch.float32, device=query.device
+        ),
+        max_seq_len=num_tokens,
+        block_tables=torch.arange(
+            num_blocks, dtype=torch.int32, device="cuda"
+        ).unsqueeze(0),
+        context_lens=torch.tensor([num_tokens], dtype=torch.int32, device="cuda"),
+        block_tables_stride0=num_blocks,
+        scale=scale_factor,
+        K_QScale_hip=scale,
+        V_QScale_hip=scale,
+        K_QScale_asm=scale,
+        V_QScale_asm=scale,
+        out_=output,
+        kv_cache_dtype="auto",
+    )
+
+    ref_key = torch.repeat_interleave(key, num_query_heads // num_heads, dim=1).float()
+    ref_value = torch.repeat_interleave(
+        value, num_query_heads // num_heads, dim=1
+    ).float()
+    scores = torch.einsum("qhd,khd->hqk", query.float(), ref_key) * scale_factor
+    ref_output = torch.einsum(
+        "hqk,khd->qhd", torch.softmax(scores, dim=-1), ref_value
+    ).to(query.dtype)
+    torch.testing.assert_close(output, ref_output, atol=2e-2, rtol=2e-2)
 
 
 def ref_paged_attn(
