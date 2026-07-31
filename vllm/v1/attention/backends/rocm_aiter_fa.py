@@ -35,6 +35,48 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 
 _PARTITION_SIZE_ROCM = 256
 _CP_TOKENS_PER_ITER_ROCM = 32 * 1024
+
+
+def _get_shuffle_kv_cache_views(
+    kv_cache: torch.Tensor,
+    head_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """View a packed vLLM cache in AITER's shuffled K and V layouts.
+
+    vLLM allocates the cache as ``[blocks, heads, tokens, 2 * head_size]``.
+    When shuffled cache is enabled, each block instead stores a contiguous
+    AITER K region followed by a contiguous AITER V region. Keeping the
+    standard allocation shape preserves vLLM's cache allocation and transfer
+    contracts, while the block stride keeps the two regions disjoint.
+    """
+    num_blocks, num_heads, block_size, packed_head_size = kv_cache.shape
+    assert packed_head_size == 2 * head_size
+    assert kv_cache.stride()[1:] == (
+        block_size * packed_head_size,
+        packed_head_size,
+        1,
+    )
+
+    x = 16 // kv_cache.element_size()
+    assert head_size % x == 0
+    assert block_size % x == 0
+
+    block_stride = kv_cache.stride(0)
+    head_stride = block_size * head_size
+    storage_offset = kv_cache.storage_offset()
+    key_cache = kv_cache.as_strided(
+        (num_blocks, num_heads, head_size // x, block_size, x),
+        (block_stride, head_stride, block_size * x, x, 1),
+        storage_offset,
+    )
+    value_cache = kv_cache.as_strided(
+        (num_blocks, num_heads, block_size // x, head_size, x),
+        (block_stride, head_stride, head_size * x, x, 1),
+        storage_offset + num_heads * block_size * head_size,
+    )
+    return key_cache, value_cache
+
+
 if current_platform.is_rocm():
     from vllm.triton_utils import tl, triton
 
@@ -127,14 +169,14 @@ if current_platform.is_rocm():
             # V: [num_blocks, num_head, page_size // x, head_dim, x]
             key_cache_ptr_offset = (
                 key_cache_ptr
-                + block_id * num_heads * head_size * PAGE_SIZE
-                + head_id * head_size * PAGE_SIZE
+                + block_id * k_cache_stride0
+                + head_id * k_cache_stride1
                 + slot_id * x
             )
             value_cache_ptr_offset = (
                 value_cache_ptr
-                + block_id * num_heads * head_size * PAGE_SIZE
-                + head_id * head_size * PAGE_SIZE
+                + block_id * v_cache_stride0
+                + head_id * v_cache_stride1
                 + (slot_id // x) * head_size * x
                 + slot_id % x
             )
@@ -169,16 +211,29 @@ if current_platform.is_rocm():
             "kv_cache_layout only supports NHD, SHUFFLE"
         )
         head_dim = key.shape[2]
-        x = 16 // key_cache.element_size()
         # assert dequant is True, "Currently, we only support "\
         # "gather cache with dequant"
-        # For k cache layout: [num_blocks, page_size, num_heads, head_dim]
-        assert head_dim == key_cache.shape[3], (
-            "We assume your kv cache layout is [num_blocks, "
-            "page_size, num_heads, head_dim], but got otherwise"
-        )
-        page_size = key_cache.shape[1]
-        num_heads = key_cache.shape[2]
+        if kv_cache_layout == "NHD":
+            # K/V: [num_blocks, page_size, num_heads, head_dim]
+            assert head_dim == key_cache.shape[3]
+            page_size = key_cache.shape[1]
+            num_heads = key_cache.shape[2]
+            x = 16 // key_cache.element_size()
+        else:
+            # K: [num_blocks, num_heads, head_dim // x, page_size, x]
+            # V: [num_blocks, num_heads, page_size // x, head_dim, x]
+            assert key_cache.ndim == 5 and value_cache.ndim == 5
+            num_heads = key_cache.shape[1]
+            page_size = key_cache.shape[3]
+            x = key_cache.shape[4]
+            assert key_cache.shape[2] * x == head_dim
+            assert value_cache.shape == (
+                key_cache.shape[0],
+                num_heads,
+                page_size // x,
+                head_dim,
+                x,
+            )
 
         # Pass actual tensor strides so the kernel works correctly
         # even when the cache is non-contiguous (e.g, for hybrid model)
@@ -226,7 +281,9 @@ if current_platform.is_rocm():
         k_stride0,
         v_stride0,
         k_cache_block_stride,
+        k_cache_head_stride,
         v_cache_block_stride,
+        v_cache_head_stride,
         block_size,
         head_size,
         num_kv_heads,
@@ -243,15 +300,11 @@ if current_platform.is_rocm():
             return
         block_id = slot_id // block_size
         block_offset = slot_id % block_size
-        k_dst_offset = (
-            block_id * k_cache_block_stride + head_id * head_size * block_size
-        )
+        k_dst_offset = block_id * k_cache_block_stride + head_id * k_cache_head_stride
         dst_k_shuffle_offset = (
             k_dst_offset + offset // x * block_size * x + block_offset * x + offset % x
         )
-        v_dst_offset = (
-            block_id * v_cache_block_stride + head_id * head_size * block_size
-        )
+        v_dst_offset = block_id * v_cache_block_stride + head_id * v_cache_head_stride
         dst_v_shuffle_offset = (
             v_dst_offset
             + block_offset // x * head_size * x
@@ -282,8 +335,16 @@ if current_platform.is_rocm():
     ):
         num_tokens = slot_mapping.shape[0]
         _, num_kv_heads, head_size = key.shape
-        num_blocks, block_size, _, _ = key_cache.shape
-        x = 16 // key_cache.element_size()
+        assert key_cache.ndim == 5 and value_cache.ndim == 5
+        num_blocks, cache_heads, _, block_size, x = key_cache.shape
+        assert cache_heads == num_kv_heads
+        assert value_cache.shape == (
+            num_blocks,
+            num_kv_heads,
+            block_size // x,
+            head_size,
+            x,
+        )
         QUANT = False
         if is_quantized_kv_cache(kv_cache_dtype):
             QUANT = True
@@ -303,7 +364,9 @@ if current_platform.is_rocm():
             key.stride(0),
             value.stride(0),
             key_cache.stride(0),
+            key_cache.stride(1),
             value_cache.stride(0),
+            value_cache.stride(1),
             block_size,
             head_size,
             num_kv_heads,
@@ -878,7 +941,9 @@ class AiterFlashAttentionImpl(AttentionImpl):
             token_to_batch=swa_token_to_batch,
             seq_starts=swa_seq_starts,
             dequant=is_quantized_kv_cache(self.kv_cache_dtype),
-            kv_cache_layout="NHD",
+            kv_cache_layout="SHUFFLE"
+            if rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+            else "NHD",
             total_tokens=swa_total_tokens,
         )
 
@@ -1070,11 +1135,18 @@ class AiterFlashAttentionImpl(AttentionImpl):
             and value_cache.dtype == query.dtype
             and query.ndim == 3
             and output.shape == query.shape
-            and key_cache.ndim == 4
-            and value_cache.shape == key_cache.shape
-            and key_cache.shape[1] == 2048
-            and key_cache.shape[2] == self.num_kv_heads
-            and key_cache.shape[3] == self.head_size
+            and key_cache.ndim == 5
+            and key_cache.shape[1] == self.num_kv_heads
+            and key_cache.shape[2] * key_cache.shape[4] == self.head_size
+            and key_cache.shape[3] == 2048
+            and value_cache.shape
+            == (
+                key_cache.shape[0],
+                self.num_kv_heads,
+                2048 // key_cache.shape[4],
+                self.head_size,
+                key_cache.shape[4],
+            )
             and cu_seqlens_q.dtype == torch.int32
             and cu_seqlens_q.ndim == 1
             and block_table.dtype == torch.int32
@@ -1094,29 +1166,13 @@ class AiterFlashAttentionImpl(AttentionImpl):
         max_seqlen_k: int,
         block_table: torch.Tensor,
     ) -> None:
-        vector_size = 16 // key_cache.element_size()
-        num_blocks, block_size, num_kv_heads, head_size = key_cache.shape
-        vector_key_cache = key_cache.reshape(
-            num_blocks,
-            num_kv_heads,
-            head_size // vector_size,
-            block_size,
-            vector_size,
-        )
-        vector_value_cache = value_cache.reshape(
-            num_blocks,
-            num_kv_heads,
-            block_size // vector_size,
-            head_size,
-            vector_size,
-        )
         start = attn_metadata.num_decodes
         stop = start + attn_metadata.num_extends
         seq_lens = attn_metadata.seq_lens[start:stop]
         rocm_aiter_ops.mha_batch_prefill_func(
             q=query,
-            k=vector_key_cache,
-            v=vector_value_cache,
+            k=key_cache,
+            v=value_cache,
             cu_seqlens_q=cu_seqlens_q,
             kv_indptr=cu_seqlens_q,
             kv_page_indices=block_table,
@@ -1148,7 +1204,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
             key: shape = [num_tokens, num_kv_heads, head_size]
             value: shape = [num_tokens, num_kv_heads, head_size]
             kv_cache: shape =
-                [num_blocks, 2, block_size, num_kv_heads, head_size]
+                [num_blocks, num_kv_heads, block_size, 2 * head_size]
             attn_metadata: Metadata for attention.
         Returns:
             shape = [num_tokens, num_heads * head_size]
@@ -1407,14 +1463,6 @@ class AiterFlashAttentionImpl(AttentionImpl):
                         device=query.device,
                     )
                     max_logits = torch.empty_like(exp_sums)
-                    num_blocks, block_size, num_kv_heads, _ = key_cache.shape
-                    x = 16 // key_cache.element_size()
-                    new_key_cache = key_cache.reshape(
-                        num_blocks, num_kv_heads, head_size // x, block_size, x
-                    )
-                    new_value_cache = value_cache.reshape(
-                        num_blocks, num_kv_heads, block_size // x, head_size, x
-                    )
                     k_qscale = (
                         layer._k_scale
                         if attn_metadata.k_scale is None
@@ -1427,8 +1475,8 @@ class AiterFlashAttentionImpl(AttentionImpl):
                     )
                     rocm_aiter_ops.paged_attention_common(
                         Q=query[:num_decode_tokens],
-                        K=new_key_cache,
-                        V=new_value_cache,
+                        K=key_cache,
+                        V=value_cache,
                         tmp_out=tmp_out,
                         max_logits=max_logits,
                         exp_sums=exp_sums,
@@ -1498,6 +1546,9 @@ class AiterFlashAttentionImpl(AttentionImpl):
     def _split_kv_cache(
         self, kv_cache: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
+            # Zero-copy AITER shuffled K/V views over the packed allocation.
+            return _get_shuffle_kv_cache_views(kv_cache, self.head_size)
         # (B, H, N, 2*hs) -> ((B, N, H, hs), (B, N, H, hs))
         return kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
 
