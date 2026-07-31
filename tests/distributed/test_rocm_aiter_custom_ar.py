@@ -14,6 +14,7 @@ from vllm.distributed.device_communicators.aiter_custom_all_reduce import (
 from vllm.distributed.parallel_state import get_tp_group, graph_capture
 from vllm.envs import disable_envs_cache
 from vllm.platforms import current_platform
+from vllm.platforms.rocm import RocmPlatform
 
 from ..utils import (
     assert_rocm_custom_allreduce_backend_state,
@@ -63,6 +64,30 @@ def test_gfx90a_legacy_allreduce_rejects_other_inputs():
         8,
         torch.empty((4096, 2), dtype=torch.bfloat16)[:, 0],
     )
+
+
+@pytest.mark.parametrize(
+    ("use_aiter", "use_custom_ar", "expected"),
+    [
+        (True, True, True),
+        (False, True, False),
+        (True, False, False),
+    ],
+)
+def test_gfx90a_platform_gate_requires_aiter_custom_ar(
+    monkeypatch: pytest.MonkeyPatch,
+    use_aiter: bool,
+    use_custom_ar: bool,
+    expected: bool,
+):
+    monkeypatch.setattr("vllm.platforms.rocm._GCN_ARCH", "gfx90a")
+    monkeypatch.setattr("vllm.platforms.rocm.envs.VLLM_ROCM_USE_AITER", use_aiter)
+    monkeypatch.setattr(
+        "vllm.platforms.rocm.envs.VLLM_ROCM_USE_AITER_CUSTOM_AR",
+        use_custom_ar,
+    )
+
+    assert RocmPlatform.use_custom_allreduce() is expected
 
 
 def _configure_aiter_custom_ar_env(monkeypatch: pytest.MonkeyPatch) -> None:
