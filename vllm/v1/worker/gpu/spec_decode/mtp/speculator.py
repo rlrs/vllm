@@ -4,7 +4,8 @@
 import torch
 import torch.nn as nn
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.v1.spec_decode.draft_config import create_draft_vllm_config
 from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
     AutoRegressiveSpeculator,
 )
@@ -33,7 +34,9 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         target_model: nn.Module,
         target_attn_layer_names: set[str],
     ) -> nn.Module:
-        draft_model = load_eagle_model(target_model, self.vllm_config)
+        draft_vllm_config = create_draft_vllm_config(self.vllm_config)
+        with set_current_vllm_config(draft_vllm_config, check_compile=True):
+            draft_model = load_eagle_model(target_model, draft_vllm_config)
         self.share_mtp_topk_indices = self.share_mtp_topk_indices and hasattr(
             draft_model.model, "set_skip_topk"
         )

@@ -28,6 +28,7 @@ from vllm.model_executor.models.llama import LlamaForCausalLM
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.spec_decode.eagle import EagleProposer
+from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 
 mimo_7b_dir = "XiaomiMiMo/MiMo-7B-Base"
 DEVICE_TYPE = current_platform.device_type
@@ -152,6 +153,45 @@ def test_mtp_can_disable_draft_expert_parallel(mock_get_quant_config):
     assert proposer.vllm_config.parallel_config.enable_ep_weight_filter is True
     assert proposer.vllm_config.parallel_config.enable_eplb is True
     assert proposer.vllm_config.parallel_config.use_sequence_parallel_moe is True
+
+
+@mock.patch("vllm.v1.worker.gpu.spec_decode.mtp.speculator.load_eagle_model")
+@mock.patch.object(VllmConfig, "get_quantization_config")
+def test_mtp_v2_uses_draft_config(mock_get_quant_config, mock_load_eagle_model):
+    """The V2 loader must use draft quantization and parallel settings."""
+    draft_quant_config = mock.MagicMock()
+    mock_get_quant_config.return_value = draft_quant_config
+    proposer = _create_mtp_proposer(num_speculative_tokens=1)
+    proposer.speculative_config.draft_expert_parallel = False
+    proposer.vllm_config.parallel_config = replace(
+        proposer.vllm_config.parallel_config,
+        tensor_parallel_size=4,
+        data_parallel_size=16,
+        enable_expert_parallel=True,
+        enable_ep_weight_filter=True,
+        enable_eplb=True,
+    )
+    speculator = object.__new__(MTPSpeculator)
+    speculator.vllm_config = proposer.vllm_config
+    speculator.share_mtp_topk_indices = False
+    expected_model = mock.MagicMock()
+
+    def load_under_draft_config(_target_model, draft_config):
+        assert get_current_vllm_config() is draft_config
+        assert draft_config.quant_config is draft_quant_config
+        assert draft_config.parallel_config.enable_expert_parallel is False
+        assert draft_config.parallel_config.enable_ep_weight_filter is False
+        assert draft_config.parallel_config.enable_eplb is False
+        return expected_model
+
+    mock_load_eagle_model.side_effect = load_under_draft_config
+    with mock.patch.object(
+        proposer.vllm_config.model_config, "get_num_experts", return_value=256
+    ):
+        model = speculator.load_draft_model(mock.MagicMock(), set())
+
+    assert model is expected_model
+    assert proposer.vllm_config.parallel_config.enable_expert_parallel is True
 
 
 @pytest.mark.parametrize("num_speculative_tokens", [1])

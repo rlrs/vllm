@@ -13,7 +13,6 @@ from vllm.config import (
     CUDAGraphMode,
     VllmConfig,
     get_layers_from_vllm_config,
-    replace,
     set_current_vllm_config,
 )
 
@@ -47,6 +46,7 @@ from vllm.v1.sample.ops.topk_topp_sampler import (
     sample_with_exponential_noise,
 )
 from vllm.v1.sample.sampler import _SAMPLING_EPS
+from vllm.v1.spec_decode.draft_config import create_draft_vllm_config
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 from vllm.v1.spec_decode.utils import (
     PADDING_SLOT_ID,
@@ -1279,57 +1279,7 @@ class SpecDecodeBaseProposer:
         """Return a VllmConfig with kernel-level overrides for the proposer.
         Subclasses may override to apply additional config changes.
         """
-        spec_cfg = self.speculative_config
-        base = self.vllm_config
-
-        if spec_cfg.method == "mtp":
-            draft_quant_config = VllmConfig.get_quantization_config(
-                spec_cfg.draft_model_config,
-                spec_cfg.draft_load_config or base.load_config,
-            )
-            base = replace(base, quant_config=draft_quant_config)
-
-        if spec_cfg.draft_expert_parallel is False:
-            base = replace(
-                base,
-                parallel_config=replace(
-                    base.parallel_config,
-                    enable_expert_parallel=False,
-                    enable_ep_weight_filter=False,
-                    enable_eplb=False,
-                ),
-            )
-
-        if spec_cfg.moe_backend is not None:
-            base = replace(
-                base,
-                kernel_config=replace(
-                    base.kernel_config,
-                    moe_backend=spec_cfg.moe_backend,
-                ),
-            )
-
-        # Note (matt): Never inherit the attention backend from base, because there are
-        # many opportunities for incompatibility, so we always independently autoselect
-        # unless explicitly specified in the speculative config.
-        base = replace(
-            base,
-            attention_config=replace(
-                base.attention_config,
-                backend=spec_cfg.attention_backend,
-            ),
-        )
-
-        if spec_cfg.kv_cache_dtype is not None:
-            base = replace(
-                base,
-                cache_config=replace(
-                    base.cache_config,
-                    cache_dtype=spec_cfg.kv_cache_dtype,
-                ),
-            )
-
-        return base
+        return create_draft_vllm_config(self.vllm_config)
 
     def _get_model(self) -> nn.Module:
         """
