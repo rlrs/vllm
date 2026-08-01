@@ -116,6 +116,11 @@ class SpeculativeConfig:
     inherits the target model's `--moe-backend` setting. Useful when the
     drafter and generator require different MoE kernels (e.g. quantized
     generator with unquantized drafter)."""
+    draft_expert_parallel: bool | None = None
+    """Whether the draft model uses expert parallelism. When `None`, the draft
+    inherits the target model's setting. When `False`, supported MTP drafters
+    tensor-shard their MoE within each target TP group and replicate it across
+    target DP replicas."""
     attention_backend: AttentionBackendEnum | None = None
     """Attention backend to use for the draft model. When `None`, the backend is
     automatically selected. Useful when the drafter requires a different attention
@@ -310,6 +315,7 @@ class SpeculativeConfig:
             "dspark",
         )
         factors.append(uses_aux_hidden_states)
+        factors.append(self.draft_expert_parallel)
 
         if uses_aux_hidden_states and self.draft_model_config is not None:
             factors.append(self.draft_model_config.compute_hash())
@@ -1238,6 +1244,11 @@ class SpeculativeConfig:
             raise ValueError(
                 "Expected num_speculative_tokens to be greater "
                 f"than zero ({self.num_speculative_tokens})."
+            )
+
+        if self.draft_expert_parallel is not None and self.method != "mtp":
+            raise ValueError(
+                "draft_expert_parallel is currently only supported with method='mtp'"
             )
 
         if self.rejection_sample_method == "synthetic":

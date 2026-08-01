@@ -14,6 +14,7 @@ from vllm.config import (
     VllmConfig,
     get_layers_from_vllm_config,
     replace,
+    set_current_vllm_config,
 )
 
 if TYPE_CHECKING:
@@ -1281,6 +1282,24 @@ class SpecDecodeBaseProposer:
         spec_cfg = self.speculative_config
         base = self.vllm_config
 
+        if spec_cfg.method == "mtp":
+            draft_quant_config = VllmConfig.get_quantization_config(
+                spec_cfg.draft_model_config,
+                spec_cfg.draft_load_config or base.load_config,
+            )
+            base = replace(base, quant_config=draft_quant_config)
+
+        if spec_cfg.draft_expert_parallel is False:
+            base = replace(
+                base,
+                parallel_config=replace(
+                    base.parallel_config,
+                    enable_expert_parallel=False,
+                    enable_ep_weight_filter=False,
+                    enable_eplb=False,
+                ),
+            )
+
         if spec_cfg.moe_backend is not None:
             base = replace(
                 base,
@@ -1320,7 +1339,10 @@ class SpecDecodeBaseProposer:
         from vllm.compilation.backends import set_model_tag
 
         draft_vllm_config = self._create_draft_vllm_config()
-        with set_model_tag("eagle_head"):
+        with (
+            set_current_vllm_config(draft_vllm_config, check_compile=True),
+            set_model_tag("eagle_head"),
+        ):
             model = get_model(
                 vllm_config=draft_vllm_config,
                 model_config=self.speculative_config.draft_model_config,

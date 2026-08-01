@@ -20,6 +20,8 @@ from vllm.config import (
     SchedulerConfig,
     SpeculativeConfig,
     VllmConfig,
+    get_current_vllm_config,
+    replace,
 )
 from vllm.config.load import LoadConfig
 from vllm.model_executor.models.llama import LlamaForCausalLM
@@ -70,7 +72,12 @@ def test_mtp_load_model_unified(mock_get_model, mock_get_layers, mock_get_pp_gro
     # Setup mocks
     mock_model = mock.MagicMock()
     mock_model.model.embed_tokens.weight.shape = (131072, 4096)
-    mock_get_model.return_value = mock_model
+
+    def load_under_draft_config(*, vllm_config, **_kwargs):
+        assert get_current_vllm_config() is vllm_config
+        return mock_model
+
+    mock_get_model.side_effect = load_under_draft_config
     # MTP does not have its own embed_tokens or lm_head
     # so it should share them with the target model
     mock_model.has_own_embed_tokens = False
@@ -113,6 +120,38 @@ def test_mtp_load_model_unified(mock_get_model, mock_get_layers, mock_get_pp_gro
     assert proposer.model.lm_head == target_model.lm_head
     # MTP shares embed_tokens with target model
     assert proposer.model.model.embed_tokens == target_model.model.embed_tokens
+
+
+@mock.patch.object(VllmConfig, "get_quantization_config")
+def test_mtp_can_disable_draft_expert_parallel(mock_get_quant_config):
+    """The draft-only override must not alter the target parallel config."""
+    draft_quant_config = mock.MagicMock()
+    mock_get_quant_config.return_value = draft_quant_config
+    proposer = _create_mtp_proposer(num_speculative_tokens=1)
+    proposer.speculative_config.draft_expert_parallel = False
+    proposer.vllm_config.parallel_config = replace(
+        proposer.vllm_config.parallel_config,
+        tensor_parallel_size=4,
+        data_parallel_size=16,
+        enable_expert_parallel=True,
+        enable_ep_weight_filter=True,
+        enable_eplb=True,
+    )
+
+    with mock.patch.object(
+        proposer.vllm_config.model_config, "get_num_experts", return_value=256
+    ):
+        draft_config = proposer._create_draft_vllm_config()
+
+    assert draft_config.quant_config is draft_quant_config
+    assert draft_config.parallel_config.enable_expert_parallel is False
+    assert draft_config.parallel_config.enable_ep_weight_filter is False
+    assert draft_config.parallel_config.enable_eplb is False
+    assert draft_config.parallel_config.use_sequence_parallel_moe is False
+    assert proposer.vllm_config.parallel_config.enable_expert_parallel is True
+    assert proposer.vllm_config.parallel_config.enable_ep_weight_filter is True
+    assert proposer.vllm_config.parallel_config.enable_eplb is True
+    assert proposer.vllm_config.parallel_config.use_sequence_parallel_moe is True
 
 
 @pytest.mark.parametrize("num_speculative_tokens", [1])

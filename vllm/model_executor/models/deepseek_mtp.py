@@ -112,11 +112,20 @@ class DeepSeekMultiTokenPredictorLayer(nn.Module):
         self.shared_head = SharedHead(
             config=config, prefix=prefix, quant_config=quant_config
         )
+
+        moe_tp_size = None
+        moe_dp_size = None
+        if vllm_config.speculative_config.draft_expert_parallel is False:
+            draft_parallel_config = vllm_config.speculative_config.draft_parallel_config
+            moe_tp_size = draft_parallel_config.tensor_parallel_size
+            moe_dp_size = 1
         self.mtp_block = DeepseekV2DecoderLayer(
             vllm_config,
             prefix,
             config=self.config,
             topk_indices_buffer=topk_indices_buffer,
+            moe_tp_size=moe_tp_size,
+            moe_dp_size=moe_dp_size,
         )
 
     def forward(

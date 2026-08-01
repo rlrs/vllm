@@ -285,6 +285,8 @@ class DeepseekV2MoE(nn.Module):
         reduce_results: bool = True,
         prefix: str = "",
         apply_routed_scale_to_output: bool = False,
+        moe_tp_size: int | None = None,
+        moe_dp_size: int | None = None,
     ):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -386,6 +388,17 @@ class DeepseekV2MoE(nn.Module):
             if self.is_fusion_moe_shared_experts_enabled
             else None,
             router_logits_dtype=self.gate.out_dtype,
+            tp_size=moe_tp_size,
+            dp_size=moe_dp_size,
+        )
+
+        moe_parallel_config = self.experts.moe_config.moe_parallel_config
+        self.ep_rank = moe_parallel_config.ep_rank
+        self.ep_size = moe_parallel_config.ep_size
+        self.n_local_physical_experts = self.n_physical_experts // self.ep_size
+        self.physical_expert_start = self.ep_rank * self.n_local_physical_experts
+        self.physical_expert_end = (
+            self.physical_expert_start + self.n_local_physical_experts
         )
 
         if (
@@ -1191,6 +1204,8 @@ class DeepseekV2DecoderLayer(nn.Module):
         prefix: str,
         config: DeepseekV2Config | None = None,
         topk_indices_buffer: torch.Tensor | None = None,
+        moe_tp_size: int | None = None,
+        moe_dp_size: int | None = None,
     ) -> None:
         super().__init__()
 
@@ -1264,6 +1279,8 @@ class DeepseekV2DecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp",
                 # aiter applies routed_scaling_factor internally
                 apply_routed_scale_to_output=not rocm_aiter_ops.is_fused_moe_enabled(),
+                moe_tp_size=moe_tp_size,
+                moe_dp_size=moe_dp_size,
             )
         else:
             self.mlp = DeepseekV2MLP(
