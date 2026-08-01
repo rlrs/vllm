@@ -75,11 +75,21 @@ def test_can_use_is_total_for_unsupported_inputs():
         (7, 4),
         (8, 8),
         (15, 8),
-        (128, 8),
+        (16, 16),
+        (31, 16),
+        (128, 16),
     ),
 )
 def test_query_tile_selection(num_queries, expected):
     assert mqa._select_block_m(num_queries) == expected
+
+
+@pytest.mark.parametrize(
+    ("block_m", "expected"),
+    ((1, (4, 2)), (2, (4, 2)), (4, (4, 2)), (8, (4, 2)), (16, (8, 1))),
+)
+def test_launch_config_selection(block_m, expected):
+    assert mqa._select_launch_config(block_m) == expected
 
 
 def test_launch_allocates_only_reduced_logits(monkeypatch):
@@ -182,7 +192,17 @@ def _is_gfx90a() -> bool:
 @pytest.mark.skipif(not _is_gfx90a(), reason="requires a gfx90a ROCm GPU")
 @pytest.mark.parametrize(
     ("num_queries", "num_keys"),
-    ((1, 65), (2, 257), (3, 257), (4, 257), (7, 257), (8, 257), (15, 257)),
+    (
+        (1, 65),
+        (2, 257),
+        (3, 257),
+        (4, 257),
+        (7, 257),
+        (8, 257),
+        (15, 257),
+        (16, 257),
+        (31, 257),
+    ),
 )
 def test_kernel_matches_torch(num_queries, num_keys):
     torch.manual_seed(91 + num_queries)

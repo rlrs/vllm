@@ -16,6 +16,7 @@ from vllm.triton_utils import tl, triton
 
 _HEADS = 32
 _HEAD_DIM = 128
+_XLARGE_BLOCK_M = 16
 _LARGE_BLOCK_M = 8
 _BLOCK_M = 4
 _SMALL_BLOCK_M = 2
@@ -150,7 +151,16 @@ def _select_block_m(num_queries: int) -> int:
         return _SMALL_BLOCK_M
     if num_queries < _LARGE_BLOCK_M:
         return _BLOCK_M
-    return _LARGE_BLOCK_M
+    if num_queries < _XLARGE_BLOCK_M:
+        return _LARGE_BLOCK_M
+    return _XLARGE_BLOCK_M
+
+
+def _select_launch_config(block_m: int) -> tuple[int, int]:
+    """Return the measured wave count and occupancy target for a query tile."""
+    if block_m == _XLARGE_BLOCK_M:
+        return 8, 1
+    return 4, 2
 
 
 def can_use_fp8_mqa_gfx90a(
@@ -301,6 +311,7 @@ def fp8_mqa_logits_gfx90a(
         triton.cdiv(num_keys, _BLOCK_N),
         triton.cdiv(num_queries, block_m),
     )
+    num_warps, waves_per_eu = _select_launch_config(block_m)
     _fp8_mqa_logits_gfx90a_kernel[grid](
         q,
         q.stride(0),
@@ -325,9 +336,9 @@ def fp8_mqa_logits_gfx90a(
         HEAD_DIM=_HEAD_DIM,
         BLOCK_M=block_m,
         BLOCK_N=_BLOCK_N,
-        num_warps=4,
+        num_warps=num_warps,
         num_stages=1,
-        waves_per_eu=2,
+        waves_per_eu=waves_per_eu,
     )
     return logits
 
