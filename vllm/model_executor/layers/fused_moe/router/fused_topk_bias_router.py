@@ -24,7 +24,15 @@ from vllm.model_executor.layers.fused_moe.router.dsv4_topk import (
 def _get_padding_mask(num_tokens: int) -> torch.Tensor | None:
     if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
         is_padding = get_forward_context().is_padding
-        return is_padding[:num_tokens] if is_padding is not None else None
+        if is_padding is None or is_padding.numel() < num_tokens:
+            # Naive DP/EP gathers router inputs before expert selection, while
+            # the forward context can still hold only this rank's local mask.
+            # Such a mask cannot describe the gathered rows and passing its
+            # shorter slice to the fused kernel is invalid. Treat the gathered
+            # padding like the native grouped-topk fallback does: route it and
+            # discard it when the EP output is scattered back to local ranks.
+            return None
+        return is_padding[:num_tokens]
     return None
 
 

@@ -3,7 +3,7 @@
 
 import builtins
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -12,6 +12,9 @@ import torch
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.model_executor.layers.fused_moe.router import router_factory
+from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+    _get_padding_mask,
+)
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
     GroupedTopKRouter,
 )
@@ -351,6 +354,20 @@ def test_fast_path_retains_standard_topk_padding_contract():
     torch.testing.assert_close(result[0], expected_weights)
     torch.testing.assert_close(result[1], padded_result[1])
     fused_topk_mock.assert_called_once()
+
+
+def test_padding_mask_ignores_short_local_mask_after_ep_gather():
+    local_mask = torch.zeros(512, dtype=torch.bool)
+    module = "vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router"
+    with (
+        patch.object(envs, "VLLM_MOE_SKIP_PADDING", True),
+        patch(f"{module}.is_forward_context_available", return_value=True),
+        patch(
+            f"{module}.get_forward_context",
+            return_value=SimpleNamespace(is_padding=local_mask),
+        ),
+    ):
+        assert _get_padding_mask(8192) is None
 
 
 def test_base_grouped_router_preserves_existing_routing():
