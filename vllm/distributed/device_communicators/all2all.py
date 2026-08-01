@@ -40,6 +40,64 @@ if has_flashinfer_nvlink_one_sided():
 logger = init_logger(__name__)
 
 
+def _should_pack_router_logits(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    internode: bool,
+) -> bool:
+    if not internode:
+        return False
+    if (
+        hidden_states.device.type != "cuda"
+        or router_logits.device != hidden_states.device
+    ):
+        return False
+    if hidden_states.ndim != 2 or router_logits.ndim != 2:
+        return False
+    if hidden_states.shape[0] != router_logits.shape[0]:
+        return False
+    if not hidden_states.is_contiguous() or not router_logits.is_contiguous():
+        return False
+    hidden_row_bytes = hidden_states.shape[1] * hidden_states.element_size()
+    router_row_bytes = router_logits.shape[1] * router_logits.element_size()
+    if hidden_row_bytes % router_logits.element_size() != 0:
+        return False
+    if router_row_bytes % hidden_states.element_size() != 0:
+        return False
+
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx90a
+
+    return on_gfx90a()
+
+
+def _pack_router_logits(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+) -> tuple[torch.Tensor, int]:
+    hidden_bytes = hidden_states.view(torch.uint8)
+    router_bytes = router_logits.view(torch.uint8)
+    return torch.cat((hidden_bytes, router_bytes), dim=-1), hidden_bytes.shape[-1]
+
+
+def _unpack_router_logits(
+    packed: torch.Tensor,
+    hidden_bytes: int,
+    hidden_dtype: torch.dtype,
+    router_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    packed_hidden, packed_router = packed.split(
+        (hidden_bytes, packed.shape[-1] - hidden_bytes), dim=-1
+    )
+    return (
+        packed_hidden.view(hidden_dtype).contiguous(),
+        packed_router.view(router_dtype).contiguous(),
+    )
+
+
 class AgRsAll2AllManager(All2AllManagerBase):
     """
     An implementation of all2all communication based on
@@ -82,6 +140,18 @@ class AgRsAll2AllManager(All2AllManagerBase):
         dist_group = self._get_comm_group(is_sequence_parallel)
         sizes = self._get_sizes(hidden_states.shape[0], dist_group)
         assert sizes[dist_group.rank_in_group] == hidden_states.shape[0]
+
+        if extra_tensors is None and _should_pack_router_logits(
+            hidden_states, router_logits, self.internode
+        ):
+            packed, hidden_bytes = _pack_router_logits(hidden_states, router_logits)
+            packed = dist_group.all_gatherv(packed, dim=0, sizes=sizes)
+            return _unpack_router_logits(
+                packed,
+                hidden_bytes,
+                hidden_states.dtype,
+                router_logits.dtype,
+            )
 
         tensors_to_gather = [hidden_states, router_logits]
         if extra_tensors is not None:
