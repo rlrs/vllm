@@ -59,6 +59,7 @@ from vllm.utils.torch_utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.config import ParallelConfig
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
 
@@ -1335,6 +1336,17 @@ def _init_stateless_group(
     )
 
 
+def _use_dp_device_communicator(parallel_config: "ParallelConfig") -> bool:
+    from vllm.platforms import current_platform
+
+    # Sequence-parallel MoE routes device collectives through the EP group.
+    return not (
+        current_platform.is_rocm()
+        and parallel_config.disable_nccl_for_dp_synchronization
+        and parallel_config.use_sequence_parallel_moe
+    )
+
+
 def _replace_active_groups(
     *,
     world: GroupCoordinator | None,
@@ -1892,7 +1904,11 @@ def initialize_model_parallel(
         )
     else:
         _DP = init_model_parallel_group(
-            group_ranks, get_world_group().local_rank, backend, group_name="dp"
+            group_ranks,
+            get_world_group().local_rank,
+            backend,
+            group_name="dp",
+            use_device_communicator=_use_dp_device_communicator(parallel_config),
         )
 
     global _EP

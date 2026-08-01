@@ -2,16 +2,43 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Literal, NamedTuple
 
 import pytest
 
 from vllm.config.model import RunnerOption
+from vllm.distributed.parallel_state import _use_dp_device_communicator
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 
 from ..utils import compare_two_settings, create_new_process_for_each_test
 
 logger = init_logger("test_expert_parallel")
+
+
+@pytest.mark.parametrize(
+    ("is_rocm", "cpu_dp_sync", "sequence_parallel_moe", "expected"),
+    [
+        (True, True, True, False),
+        (False, True, True, True),
+        (True, False, True, True),
+        (True, True, False, True),
+    ],
+)
+def test_dp_device_communicator_gate(
+    monkeypatch,
+    is_rocm: bool,
+    cpu_dp_sync: bool,
+    sequence_parallel_moe: bool,
+    expected: bool,
+):
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: is_rocm)
+    parallel_config = SimpleNamespace(
+        disable_nccl_for_dp_synchronization=cpu_dp_sync,
+        use_sequence_parallel_moe=sequence_parallel_moe,
+    )
+    assert _use_dp_device_communicator(parallel_config) is expected
 
 
 class ParallelSetup(NamedTuple):
