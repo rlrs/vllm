@@ -16,6 +16,7 @@ from vllm.triton_utils import tl, triton
 
 _HEADS = 32
 _HEAD_DIM = 128
+_LARGE_BLOCK_M = 8
 _BLOCK_M = 4
 _SMALL_BLOCK_M = 2
 _BLOCK_N = 64
@@ -147,7 +148,9 @@ def _select_block_m(num_queries: int) -> int:
         return 1
     if num_queries < _BLOCK_M:
         return _SMALL_BLOCK_M
-    return _BLOCK_M
+    if num_queries < _LARGE_BLOCK_M:
+        return _BLOCK_M
+    return _LARGE_BLOCK_M
 
 
 def can_use_fp8_mqa_gfx90a(
