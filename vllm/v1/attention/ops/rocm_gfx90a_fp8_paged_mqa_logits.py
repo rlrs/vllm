@@ -67,6 +67,8 @@ def _fp8_paged_mqa_logits_gfx90a_kernel(
     weights_stride_batch: tl.int64,
     weights_stride_head: tl.int64,
     context_lens_ptr,
+    context_lens_stride_batch: tl.int64,
+    context_lens_stride_token: tl.int64,
     block_tables_ptr,
     block_tables_stride_batch: tl.int64,
     block_tables_stride_page: tl.int64,
@@ -75,18 +77,31 @@ def _fp8_paged_mqa_logits_gfx90a_kernel(
     logits_stride_token: tl.int64,
     num_cache_blocks,
     max_model_len,
+    NEXT_N: tl.constexpr,
     HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    SEQ_LENS_2D: tl.constexpr,
 ):
     logical_page = tl.program_id(0)
-    batch_idx = tl.program_id(1)
+    query_idx = tl.program_id(1)
+    batch_idx = query_idx // NEXT_N
+    token_idx = query_idx % NEXT_N
 
     head_offsets = tl.arange(0, HEADS)
     dim_offsets = tl.arange(0, HEAD_DIM)
     token_offsets = tl.arange(0, BLOCK_SIZE)
     logical_tokens = logical_page * BLOCK_SIZE + token_offsets
-    context_len = tl.load(context_lens_ptr + batch_idx)
+    if SEQ_LENS_2D:
+        context_len = tl.load(
+            context_lens_ptr
+            + batch_idx * context_lens_stride_batch
+            + token_idx * context_lens_stride_token
+        )
+    else:
+        request_len = tl.load(context_lens_ptr + batch_idx * context_lens_stride_batch)
+        context_len = request_len - NEXT_N + token_idx + 1
+    context_len = tl.maximum(context_len, 0)
     # During CUDA graph capture the host-side grid bound is max_model_len.
     # Return before loading q/cache or issuing an MFMA for inactive pages.
     if logical_page * BLOCK_SIZE >= context_len:
@@ -106,7 +121,7 @@ def _fp8_paged_mqa_logits_gfx90a_kernel(
 
     q = tl.load(
         q_ptr
-        + batch_idx * q_stride_batch
+        + query_idx * q_stride_batch
         + head_offsets[:, None] * q_stride_head
         + dim_offsets[None, :] * q_stride_dim
     ).to(tl.float16)
@@ -138,7 +153,7 @@ def _fp8_paged_mqa_logits_gfx90a_kernel(
     per_head_scores = tl.maximum(per_head_scores, 0.0)
     weights = tl.load(
         weights_ptr
-        + batch_idx * weights_stride_batch
+        + query_idx * weights_stride_batch
         + head_offsets * weights_stride_head
     )
     logits = tl.sum(per_head_scores * weights[:, None], axis=0)
@@ -153,7 +168,7 @@ def _fp8_paged_mqa_logits_gfx90a_kernel(
     logits = tl.where(valid_tokens & valid_block, logits, float("-inf"))
     tl.store(
         logits_ptr
-        + batch_idx * logits_stride_batch
+        + query_idx * logits_stride_batch
         + logical_tokens * logits_stride_token,
         logits,
         mask=logical_tokens < max_model_len,
@@ -175,6 +190,8 @@ def _fp8_token_paged_mqa_logits_gfx90a_kernel(
     weights_stride_batch: tl.int64,
     weights_stride_head: tl.int64,
     context_lens_ptr,
+    context_lens_stride_batch: tl.int64,
+    context_lens_stride_token: tl.int64,
     block_tables_ptr,
     block_tables_stride_batch: tl.int64,
     block_tables_stride_page: tl.int64,
@@ -183,18 +200,31 @@ def _fp8_token_paged_mqa_logits_gfx90a_kernel(
     logits_stride_token: tl.int64,
     num_cache_blocks,
     max_model_len,
+    NEXT_N: tl.constexpr,
     HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     TOKENS_PER_PROGRAM: tl.constexpr,
+    SEQ_LENS_2D: tl.constexpr,
 ):
     token_tile = tl.program_id(0)
-    batch_idx = tl.program_id(1)
+    query_idx = tl.program_id(1)
+    batch_idx = query_idx // NEXT_N
+    token_idx = query_idx % NEXT_N
 
     head_offsets = tl.arange(0, HEADS)
     dim_offsets = tl.arange(0, HEAD_DIM)
     token_offsets = tl.arange(0, TOKENS_PER_PROGRAM)
     logical_tokens = token_tile * TOKENS_PER_PROGRAM + token_offsets
-    context_len = tl.load(context_lens_ptr + batch_idx)
+    if SEQ_LENS_2D:
+        context_len = tl.load(
+            context_lens_ptr
+            + batch_idx * context_lens_stride_batch
+            + token_idx * context_lens_stride_token
+        )
+    else:
+        request_len = tl.load(context_lens_ptr + batch_idx * context_lens_stride_batch)
+        context_len = request_len - NEXT_N + token_idx + 1
+    context_len = tl.maximum(context_len, 0)
     # Keep captured full-capacity grids cheap for short active contexts.
     if token_tile * TOKENS_PER_PROGRAM >= context_len:
         return
@@ -214,7 +244,7 @@ def _fp8_token_paged_mqa_logits_gfx90a_kernel(
 
     q = tl.load(
         q_ptr
-        + batch_idx * q_stride_batch
+        + query_idx * q_stride_batch
         + head_offsets[:, None] * q_stride_head
         + dim_offsets[None, :] * q_stride_dim
     ).to(tl.float16)
@@ -234,7 +264,7 @@ def _fp8_token_paged_mqa_logits_gfx90a_kernel(
     per_head_scores = tl.maximum(per_head_scores, 0.0)
     weights = tl.load(
         weights_ptr
-        + batch_idx * weights_stride_batch
+        + query_idx * weights_stride_batch
         + head_offsets * weights_stride_head
     )
     logits = tl.sum(per_head_scores * weights[:, None], axis=0)
@@ -247,7 +277,7 @@ def _fp8_token_paged_mqa_logits_gfx90a_kernel(
     logits = tl.where(valid_tokens & valid_blocks, logits, float("-inf"))
     tl.store(
         logits_ptr
-        + batch_idx * logits_stride_batch
+        + query_idx * logits_stride_batch
         + logical_tokens * logits_stride_token,
         logits,
         mask=logical_tokens < max_model_len,
@@ -280,7 +310,9 @@ def can_use_fp8_paged_mqa_gfx90a(
     if q.device.type != "cuda" or q.dtype != torch.float8_e4m3fn or q.ndim != 4:
         return False
     batch_size, next_n, heads, head_dim = q.shape
-    if (next_n, heads, head_dim) != (1, 32, 128) or not q.is_contiguous():
+    if next_n not in (1, 2) or (heads, head_dim) != (32, 128):
+        return False
+    if not q.is_contiguous():
         return False
 
     if (
@@ -300,16 +332,23 @@ def can_use_fp8_paged_mqa_gfx90a(
     if (
         weights.device != q.device
         or weights.dtype != torch.float32
-        or tuple(weights.shape) != (batch_size, heads)
+        or tuple(weights.shape) != (batch_size * next_n, heads)
         or not weights.is_contiguous()
     ):
         return False
     if (
         context_lens.device != q.device
         or context_lens.dtype != torch.int32
-        or context_lens.numel() != batch_size
         or not context_lens.is_contiguous()
     ):
+        return False
+    if context_lens.ndim == 1:
+        if context_lens.shape[0] != batch_size:
+            return False
+    elif context_lens.ndim == 2:
+        if tuple(context_lens.shape) != (batch_size, next_n):
+            return False
+    else:
         return False
     if (
         block_tables.device != q.device
@@ -333,7 +372,7 @@ def _validate_fp8_paged_mqa_inputs(
     context_lens: torch.Tensor,
     block_tables: torch.Tensor,
     max_model_len: int,
-) -> tuple[int, int, int, int, torch.Tensor]:
+) -> tuple[int, int, int, int, int, torch.Tensor]:
     _require(q.device.type == "cuda", "q must be on a ROCm GPU")
     _require(
         q.dtype == torch.float8_e4m3fn,
@@ -344,7 +383,7 @@ def _validate_fp8_paged_mqa_inputs(
         "q must have shape [batch, next_n, heads, head_dim]",
     )
     batch_size, next_n, heads, head_dim = q.shape
-    _require(next_n == 1, "only next_n == 1 decode is supported")
+    _require(next_n in (1, 2), "only next_n in {1, 2} decode is supported")
     _require(heads == 32, "only 32 indexer heads are supported")
     _require(
         head_dim == 128,
@@ -376,8 +415,8 @@ def _validate_fp8_paged_mqa_inputs(
     )
     _require(weights.dtype == torch.float32, "weights must use torch.float32")
     _require(
-        tuple(weights.shape) == (batch_size, heads),
-        "weights must have shape [batch, 32]",
+        tuple(weights.shape) == (batch_size * next_n, heads),
+        "weights must have shape [batch * next_n, 32]",
     )
     _require(weights.is_contiguous(), "weights must be contiguous")
 
@@ -390,12 +429,15 @@ def _validate_fp8_paged_mqa_inputs(
         "context_lens must use torch.int32",
     )
     _require(
-        context_lens.numel() == batch_size,
-        "context_lens must contain one value per batch row",
-    )
-    _require(
         context_lens.is_contiguous(),
         "context_lens must be contiguous",
+    )
+    _require(
+        (context_lens.ndim == 1 and context_lens.shape[0] == batch_size)
+        or (
+            context_lens.ndim == 2 and tuple(context_lens.shape) == (batch_size, next_n)
+        ),
+        "context_lens must have shape [batch] or [batch, next_n]",
     )
 
     _require(
@@ -419,10 +461,11 @@ def _validate_fp8_paged_mqa_inputs(
     )
     return (
         batch_size,
+        next_n,
         heads,
         head_dim,
         block_size,
-        context_lens.reshape(batch_size),
+        context_lens,
     )
 
 
@@ -435,13 +478,14 @@ def fp8_paged_mqa_logits_gfx90a(
     max_model_len: int,
     max_context_len: int | None = None,
 ) -> torch.Tensor:
-    """Compute one-token sparse-indexer decode logits on gfx90a.
+    """Compute sparse-indexer decode logits on gfx90a.
 
     ``max_context_len`` must be a CPU-side upper bound for every value in
     ``context_lens``. The caller may omit it to launch for ``max_model_len``.
     """
     (
         batch_size,
+        next_n,
         heads,
         head_dim,
         block_size,
@@ -474,9 +518,10 @@ def fp8_paged_mqa_logits_gfx90a(
     value_width = block_size * head_dim
     cache_values = packed_cache[:, :value_width].view(torch.float8_e4m3fn)
     cache_scales = packed_cache[:, value_width:].view(torch.float32)
-    q_decode = q[:, 0]
+    num_queries = batch_size * next_n
+    q_decode = q.reshape(num_queries, heads, head_dim)
     logits = torch.full(
-        (batch_size, max_model_len),
+        (num_queries, max_model_len),
         float("-inf"),
         device=q.device,
         dtype=torch.float32,
@@ -486,7 +531,7 @@ def fp8_paged_mqa_logits_gfx90a(
         tokens_per_program = 16
         grid = (
             triton.cdiv(max_context_len, tokens_per_program),
-            batch_size,
+            num_queries,
         )
         _fp8_token_paged_mqa_logits_gfx90a_kernel[grid](
             q_decode,
@@ -502,6 +547,8 @@ def fp8_paged_mqa_logits_gfx90a(
             weights.stride(0),
             weights.stride(1),
             context_lens,
+            context_lens.stride(0),
+            context_lens.stride(1) if context_lens.ndim == 2 else 0,
             block_tables,
             block_tables.stride(0),
             block_tables.stride(1),
@@ -510,16 +557,18 @@ def fp8_paged_mqa_logits_gfx90a(
             logits.stride(1),
             kv_cache.shape[0],
             max_model_len=max_model_len,
+            NEXT_N=next_n,
             HEADS=heads,
             HEAD_DIM=head_dim,
             TOKENS_PER_PROGRAM=tokens_per_program,
+            SEQ_LENS_2D=context_lens.ndim == 2,
             num_warps=4,
             waves_per_eu=2,
         )
     else:
         grid = (
             triton.cdiv(max_context_len, block_size),
-            batch_size,
+            num_queries,
         )
         _fp8_paged_mqa_logits_gfx90a_kernel[grid](
             q_decode,
@@ -536,6 +585,8 @@ def fp8_paged_mqa_logits_gfx90a(
             weights.stride(0),
             weights.stride(1),
             context_lens,
+            context_lens.stride(0),
+            context_lens.stride(1) if context_lens.ndim == 2 else 0,
             block_tables,
             block_tables.stride(0),
             block_tables.stride(1),
@@ -544,9 +595,11 @@ def fp8_paged_mqa_logits_gfx90a(
             logits.stride(1),
             kv_cache.shape[0],
             max_model_len=max_model_len,
+            NEXT_N=next_n,
             HEADS=heads,
             HEAD_DIM=head_dim,
             BLOCK_SIZE=block_size,
+            SEQ_LENS_2D=context_lens.ndim == 2,
             num_warps=4,
             waves_per_eu=2,
         )

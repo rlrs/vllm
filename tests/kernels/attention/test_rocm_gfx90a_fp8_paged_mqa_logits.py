@@ -24,8 +24,10 @@ def make_fake_inputs(
     q_dtype=torch.float8_e4m3fn,
     cache_shape=(32, 64, 1, 132),
     table_width=None,
+    context_lens_shape=None,
 ):
     batch_size = q_shape[0]
+    next_n = q_shape[1]
     block_size = cache_shape[1]
     if table_width is None:
         table_width = 32768 // block_size
@@ -37,12 +39,12 @@ def make_fake_inputs(
             dtype=torch.uint8,
         )
         weights = torch.empty(
-            (batch_size, 32),
+            (batch_size * next_n, 32),
             device="cuda",
             dtype=torch.float32,
         )
         context_lens = torch.empty(
-            (batch_size,),
+            context_lens_shape or (batch_size,),
             device="cuda",
             dtype=torch.int32,
         )
@@ -58,11 +60,11 @@ def make_fake_inputs(
 def test_validate_accepts_measured_page_sizes(block_size):
     inputs = make_fake_inputs(cache_shape=(32, block_size, 1, 132))
 
-    batch_size, heads, head_dim, actual_block_size, context_lens = (
+    batch_size, next_n, heads, head_dim, actual_block_size, context_lens = (
         _validate_fp8_paged_mqa_inputs(*inputs, 32768)
     )
 
-    assert (batch_size, heads, head_dim) == (2, 32, 128)
+    assert (batch_size, next_n, heads, head_dim) == (2, 1, 32, 128)
     assert actual_block_size == block_size
     assert context_lens.shape == (2,)
 
@@ -70,7 +72,7 @@ def test_validate_accepts_measured_page_sizes(block_size):
 @pytest.mark.parametrize(
     ("input_overrides", "message"),
     (
-        ({"q_shape": (2, 2, 32, 128)}, "only next_n == 1"),
+        ({"q_shape": (2, 3, 32, 128)}, r"only next_n in \{1, 2\}"),
         ({"q_shape": (2, 1, 16, 128)}, "only 32 indexer heads"),
         ({"q_shape": (2, 1, 32, 64)}, "head dimension 128"),
         ({"q_dtype": torch.float8_e4m3fnuz}, "OCP torch.float8_e4m3fn"),
@@ -95,7 +97,7 @@ def test_validate_rejects_short_block_table():
 
 
 def test_can_use_is_total_for_unsupported_inputs():
-    inputs = make_fake_inputs(q_shape=(2, 2, 32, 128))
+    inputs = make_fake_inputs(q_shape=(2, 3, 32, 128))
 
     assert not can_use_fp8_paged_mqa_gfx90a(*inputs, 32768)
     assert not can_use_fp8_paged_mqa_gfx90a(
@@ -103,6 +105,27 @@ def test_can_use_is_total_for_unsupported_inputs():
         *inputs[1:],
         32768,
     )
+
+
+@pytest.mark.parametrize("context_lens_shape", ((2,), (2, 2)))
+def test_validate_accepts_two_token_decode(context_lens_shape):
+    inputs = make_fake_inputs(
+        q_shape=(2, 2, 32, 128),
+        context_lens_shape=context_lens_shape,
+    )
+
+    batch_size, next_n, heads, head_dim, block_size, context_lens = (
+        _validate_fp8_paged_mqa_inputs(*inputs, 32768)
+    )
+
+    assert (batch_size, next_n, heads, head_dim, block_size) == (
+        2,
+        2,
+        32,
+        128,
+        64,
+    )
+    assert context_lens.shape == context_lens_shape
 
 
 @pytest.mark.parametrize("max_context_len", (0, 32769, 1.5))
@@ -164,6 +187,42 @@ def test_launch_grid_uses_active_context_bound(
     launch.assert_called_once()
 
 
+def test_two_token_launch_flattens_query_rows(monkeypatch):
+    inputs = make_fake_inputs(
+        q_shape=(2, 2, 32, 128),
+        context_lens_shape=(2, 2),
+    )
+    with FakeTensorMode():
+        output = torch.empty((4, 32768), device="cuda", dtype=torch.float32)
+    full = MagicMock(return_value=output)
+    launch = MagicMock()
+    kernel = MagicMock()
+    kernel.__getitem__.return_value = launch
+    monkeypatch.setattr(paged_mqa.torch, "full", full)
+    monkeypatch.setattr(paged_mqa, "_require_gfx90a", lambda _device: None)
+    monkeypatch.setattr(
+        paged_mqa,
+        "_fp8_paged_mqa_logits_gfx90a_kernel",
+        kernel,
+    )
+
+    actual = fp8_paged_mqa_logits_gfx90a(
+        *inputs,
+        32768,
+        max_context_len=129,
+    )
+
+    assert actual is output
+    kernel.__getitem__.assert_called_once_with((3, 4))
+    full.assert_called_once_with(
+        (4, 32768),
+        float("-inf"),
+        device=inputs[0].device,
+        dtype=torch.float32,
+    )
+    launch.assert_called_once()
+
+
 def test_direct_call_rejects_non_gfx90a(monkeypatch):
     inputs = make_fake_inputs()
     monkeypatch.setattr(torch.version, "hip", "7.1")
@@ -212,7 +271,7 @@ def test_rocm_dispatch_selects_only_exact_gfx90a_contract(monkeypatch):
 def test_rocm_dispatch_preserves_existing_fallback(monkeypatch):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse
 
-    inputs = make_fake_inputs(q_shape=(2, 2, 32, 128))
+    inputs = make_fake_inputs(q_shape=(2, 3, 32, 128))
     result = object()
     fallback = MagicMock(return_value=result)
     mock_rocm_ops = MagicMock()
@@ -385,6 +444,127 @@ def test_kernel_reads_vllm_preshuffled_cache(block_size, scale_fmt):
         scores = (scores * weights[batch_idx, :, None]).sum(dim=0)
         scores *= scale[physical_tokens]
         expected[batch_idx, :context_len] = scores
+
+    torch.testing.assert_close(
+        actual,
+        expected,
+        rtol=5.0e-5,
+        atol=5.0e-5,
+    )
+
+
+@pytest.mark.skipif(not _is_gfx90a(), reason="requires a gfx90a ROCm GPU")
+@pytest.mark.parametrize("explicit_token_lens", (False, True))
+def test_two_token_kernel_matches_causal_reference(explicit_token_lens):
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        indexer_k_quant_and_cache_triton,
+    )
+
+    torch.manual_seed(149)
+    batch_size = 2
+    next_n = 2
+    heads = 32
+    head_dim = 128
+    block_size = 64
+    max_model_len = 256
+    pages_per_request = max_model_len // block_size
+    num_blocks = batch_size * pages_per_request
+    num_physical_tokens = num_blocks * block_size
+
+    source_k = torch.randn(
+        (num_physical_tokens, head_dim),
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    cache_storage = torch.empty(
+        (num_blocks, block_size, head_dim + 4),
+        device="cuda",
+        dtype=torch.uint8,
+    )
+    slot_mapping = torch.arange(
+        num_physical_tokens,
+        device="cuda",
+        dtype=torch.int64,
+    )
+    indexer_k_quant_and_cache_triton(
+        source_k,
+        cache_storage,
+        slot_mapping,
+        quant_block_size=128,
+        scale_fmt="ue8m0",
+    )
+    cache = cache_storage.unsqueeze(-2)
+
+    packed_cache = cache.view(num_blocks, -1)
+    value_width = block_size * head_dim
+    quantized_k = (
+        packed_cache[:, :value_width]
+        .view(torch.float8_e4m3fn)
+        .reshape(num_blocks, block_size // 16, head_dim // 16, 16, 16)
+        .permute(0, 1, 3, 2, 4)
+        .reshape(num_physical_tokens, head_dim)
+    )
+    scale = packed_cache[:, value_width:].view(torch.float32).reshape(-1)
+
+    q = (
+        torch.randn(
+            (batch_size, next_n, heads, head_dim),
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        .to(torch.float8_e4m3fn)
+        .contiguous()
+    )
+    weights = torch.randn(
+        (batch_size * next_n, heads),
+        device="cuda",
+        dtype=torch.float32,
+    )
+    request_lens = torch.tensor(
+        [253, 191],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    token_lens = torch.stack((request_lens - 1, request_lens), dim=1)
+    context_lens = token_lens if explicit_token_lens else request_lens
+    block_tables = torch.arange(
+        num_blocks,
+        device="cuda",
+        dtype=torch.int32,
+    ).reshape(batch_size, pages_per_request)
+
+    actual = fp8_paged_mqa_logits_gfx90a(
+        q,
+        cache,
+        weights,
+        context_lens,
+        block_tables,
+        max_model_len,
+        max_context_len=int(token_lens.max().item()),
+    )
+
+    expected = torch.full_like(actual, float("-inf"))
+    for batch_idx in range(batch_size):
+        physical_tokens = torch.cat(
+            [
+                torch.arange(
+                    int(block_tables[batch_idx, page].item()) * block_size,
+                    (int(block_tables[batch_idx, page].item()) + 1) * block_size,
+                    device="cuda",
+                )
+                for page in range(pages_per_request)
+            ]
+        )
+        for token_idx in range(next_n):
+            context_len = int(token_lens[batch_idx, token_idx].item())
+            active_tokens = physical_tokens[:context_len]
+            scores = torch.relu(
+                q[batch_idx, token_idx].float() @ quantized_k[active_tokens].float().T
+            )
+            query_idx = batch_idx * next_n + token_idx
+            scores = (scores * weights[query_idx, :, None]).sum(dim=0)
+            scores *= scale[active_tokens]
+            expected[query_idx, :context_len] = scores
 
     torch.testing.assert_close(
         actual,
