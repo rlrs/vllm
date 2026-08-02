@@ -221,6 +221,43 @@ def test_two_token_launch_flattens_query_rows(monkeypatch):
         dtype=torch.float32,
     )
     launch.assert_called_once()
+    assert launch.call_args.kwargs["num_warps"] == 4
+    assert launch.call_args.kwargs["waves_per_eu"] == 2
+
+
+def test_two_token_production_pages_use_measured_launch(monkeypatch):
+    inputs = make_fake_inputs(
+        q_shape=(2, 2, 32, 128),
+        cache_shape=(32, 16, 1, 132),
+        context_lens_shape=(2, 2),
+    )
+    with FakeTensorMode():
+        output = torch.empty((4, 32768), device="cuda", dtype=torch.float32)
+    full = MagicMock(return_value=output)
+    launch = MagicMock()
+    kernel = MagicMock()
+    kernel.__getitem__.return_value = launch
+    monkeypatch.setattr(paged_mqa.torch, "full", full)
+    monkeypatch.setattr(paged_mqa, "_require_gfx90a", lambda _device: None)
+    monkeypatch.setattr(
+        paged_mqa,
+        "_fp8_paged_mqa_logits_gfx90a_kernel",
+        kernel,
+    )
+
+    actual = fp8_paged_mqa_logits_gfx90a(
+        *inputs,
+        32768,
+        max_context_len=129,
+    )
+
+    assert actual is output
+    kernel.__getitem__.assert_called_once_with((9, 4))
+    assert launch.call_args.kwargs["num_warps"] == 2
+    assert launch.call_args.kwargs["num_stages"] == 1
+    assert launch.call_args.kwargs["waves_per_eu"] == 4
+    assert launch.call_args.kwargs["matrix_instr_nonkdim"] == 16
+    assert launch.call_args.kwargs["kpack"] == 1
 
 
 def test_direct_call_rejects_non_gfx90a(monkeypatch):
@@ -454,8 +491,9 @@ def test_kernel_reads_vllm_preshuffled_cache(block_size, scale_fmt):
 
 
 @pytest.mark.skipif(not _is_gfx90a(), reason="requires a gfx90a ROCm GPU")
+@pytest.mark.parametrize("block_size", (16, 64))
 @pytest.mark.parametrize("explicit_token_lens", (False, True))
-def test_two_token_kernel_matches_causal_reference(explicit_token_lens):
+def test_two_token_kernel_matches_causal_reference(block_size, explicit_token_lens):
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
         indexer_k_quant_and_cache_triton,
     )
@@ -465,7 +503,6 @@ def test_two_token_kernel_matches_causal_reference(explicit_token_lens):
     next_n = 2
     heads = 32
     head_dim = 128
-    block_size = 64
     max_model_len = 256
     pages_per_request = max_model_len // block_size
     num_blocks = batch_size * pages_per_request

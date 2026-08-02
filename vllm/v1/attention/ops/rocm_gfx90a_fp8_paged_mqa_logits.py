@@ -570,6 +570,18 @@ def fp8_paged_mqa_logits_gfx90a(
             triton.cdiv(max_context_len, block_size),
             num_queries,
         )
+        launch_config = {
+            "num_warps": 4,
+            "waves_per_eu": 2,
+        }
+        if next_n == 2 and block_size == 16:
+            launch_config = {
+                "num_warps": 2,
+                "num_stages": 1,
+                "waves_per_eu": 4,
+                "matrix_instr_nonkdim": 16,
+                "kpack": 1,
+            }
         _fp8_paged_mqa_logits_gfx90a_kernel[grid](
             q_decode,
             q_decode.stride(0),
@@ -600,8 +612,7 @@ def fp8_paged_mqa_logits_gfx90a(
             HEAD_DIM=head_dim,
             BLOCK_SIZE=block_size,
             SEQ_LENS_2D=context_lens.ndim == 2,
-            num_warps=4,
-            waves_per_eu=2,
+            **launch_config,
         )
     return logits
 
