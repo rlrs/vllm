@@ -72,7 +72,10 @@ def test_validate_accepts_measured_page_sizes(block_size):
 @pytest.mark.parametrize(
     ("input_overrides", "message"),
     (
-        ({"q_shape": (2, 3, 32, 128)}, r"only next_n in \{1, 2\}"),
+        (
+            {"q_shape": (2, 5, 32, 128)},
+            r"only next_n in \{1, 2, 3, 4\}",
+        ),
         ({"q_shape": (2, 1, 16, 128)}, "only 32 indexer heads"),
         ({"q_shape": (2, 1, 32, 64)}, "head dimension 128"),
         ({"q_dtype": torch.float8_e4m3fnuz}, "OCP torch.float8_e4m3fn"),
@@ -97,7 +100,7 @@ def test_validate_rejects_short_block_table():
 
 
 def test_can_use_is_total_for_unsupported_inputs():
-    inputs = make_fake_inputs(q_shape=(2, 3, 32, 128))
+    inputs = make_fake_inputs(q_shape=(2, 5, 32, 128))
 
     assert not can_use_fp8_paged_mqa_gfx90a(*inputs, 32768)
     assert not can_use_fp8_paged_mqa_gfx90a(
@@ -107,10 +110,12 @@ def test_can_use_is_total_for_unsupported_inputs():
     )
 
 
-@pytest.mark.parametrize("context_lens_shape", ((2,), (2, 2)))
-def test_validate_accepts_two_token_decode(context_lens_shape):
+@pytest.mark.parametrize("next_n", (2, 3, 4))
+@pytest.mark.parametrize("explicit_token_lens", (False, True))
+def test_validate_accepts_small_multi_token_decode(next_n, explicit_token_lens):
+    context_lens_shape = (2, next_n) if explicit_token_lens else (2,)
     inputs = make_fake_inputs(
-        q_shape=(2, 2, 32, 128),
+        q_shape=(2, next_n, 32, 128),
         context_lens_shape=context_lens_shape,
     )
 
@@ -120,7 +125,7 @@ def test_validate_accepts_two_token_decode(context_lens_shape):
 
     assert (batch_size, next_n, heads, head_dim, block_size) == (
         2,
-        2,
+        next_n,
         32,
         128,
         64,
@@ -225,14 +230,17 @@ def test_two_token_launch_flattens_query_rows(monkeypatch):
     assert launch.call_args.kwargs["waves_per_eu"] == 2
 
 
-def test_two_token_production_pages_use_measured_launch(monkeypatch):
+@pytest.mark.parametrize("next_n", (2, 3, 4))
+def test_multi_token_production_pages_use_measured_launch(monkeypatch, next_n):
     inputs = make_fake_inputs(
-        q_shape=(2, 2, 32, 128),
+        q_shape=(2, next_n, 32, 128),
         cache_shape=(32, 16, 1, 132),
-        context_lens_shape=(2, 2),
+        context_lens_shape=(2, next_n),
     )
     with FakeTensorMode():
-        output = torch.empty((4, 32768), device="cuda", dtype=torch.float32)
+        output = torch.empty(
+            (2 * next_n, 32768), device="cuda", dtype=torch.float32
+        )
     full = MagicMock(return_value=output)
     launch = MagicMock()
     kernel = MagicMock()
@@ -252,7 +260,7 @@ def test_two_token_production_pages_use_measured_launch(monkeypatch):
     )
 
     assert actual is output
-    kernel.__getitem__.assert_called_once_with((9, 4))
+    kernel.__getitem__.assert_called_once_with((9, 2 * next_n))
     assert launch.call_args.kwargs["num_warps"] == 2
     assert launch.call_args.kwargs["num_stages"] == 1
     assert launch.call_args.kwargs["waves_per_eu"] == 4
@@ -308,7 +316,7 @@ def test_rocm_dispatch_selects_only_exact_gfx90a_contract(monkeypatch):
 def test_rocm_dispatch_preserves_existing_fallback(monkeypatch):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse
 
-    inputs = make_fake_inputs(q_shape=(2, 3, 32, 128))
+    inputs = make_fake_inputs(q_shape=(2, 5, 32, 128))
     result = object()
     fallback = MagicMock(return_value=result)
     mock_rocm_ops = MagicMock()
@@ -493,14 +501,16 @@ def test_kernel_reads_vllm_preshuffled_cache(block_size, scale_fmt):
 @pytest.mark.skipif(not _is_gfx90a(), reason="requires a gfx90a ROCm GPU")
 @pytest.mark.parametrize("block_size", (16, 64))
 @pytest.mark.parametrize("explicit_token_lens", (False, True))
-def test_two_token_kernel_matches_causal_reference(block_size, explicit_token_lens):
+@pytest.mark.parametrize("next_n", (2, 3, 4))
+def test_multi_token_kernel_matches_causal_reference(
+    block_size, explicit_token_lens, next_n
+):
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
         indexer_k_quant_and_cache_triton,
     )
 
     torch.manual_seed(149)
     batch_size = 2
-    next_n = 2
     heads = 32
     head_dim = 128
     max_model_len = 256
@@ -562,7 +572,10 @@ def test_two_token_kernel_matches_causal_reference(block_size, explicit_token_le
         device="cuda",
         dtype=torch.int32,
     )
-    token_lens = torch.stack((request_lens - 1, request_lens), dim=1)
+    token_lens = torch.stack(
+        tuple(request_lens - next_n + token_idx + 1 for token_idx in range(next_n)),
+        dim=1,
+    )
     context_lens = token_lens if explicit_token_lens else request_lens
     block_tables = torch.arange(
         num_blocks,

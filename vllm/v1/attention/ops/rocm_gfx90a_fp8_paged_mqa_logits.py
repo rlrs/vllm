@@ -310,7 +310,7 @@ def can_use_fp8_paged_mqa_gfx90a(
     if q.device.type != "cuda" or q.dtype != torch.float8_e4m3fn or q.ndim != 4:
         return False
     batch_size, next_n, heads, head_dim = q.shape
-    if next_n not in (1, 2) or (heads, head_dim) != (32, 128):
+    if next_n not in (1, 2, 3, 4) or (heads, head_dim) != (32, 128):
         return False
     if not q.is_contiguous():
         return False
@@ -383,7 +383,10 @@ def _validate_fp8_paged_mqa_inputs(
         "q must have shape [batch, next_n, heads, head_dim]",
     )
     batch_size, next_n, heads, head_dim = q.shape
-    _require(next_n in (1, 2), "only next_n in {1, 2} decode is supported")
+    _require(
+        next_n in (1, 2, 3, 4),
+        "only next_n in {1, 2, 3, 4} decode is supported",
+    )
     _require(heads == 32, "only 32 indexer heads are supported")
     _require(
         head_dim == 128,
@@ -574,7 +577,7 @@ def fp8_paged_mqa_logits_gfx90a(
             "num_warps": 4,
             "waves_per_eu": 2,
         }
-        if next_n == 2 and block_size == 16:
+        if next_n > 1 and block_size == 16:
             launch_config = {
                 "num_warps": 2,
                 "num_stages": 1,
