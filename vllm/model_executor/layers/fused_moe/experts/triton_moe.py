@@ -347,12 +347,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 use_int8_w8a16=self.quant_config.use_int8_w8a16,
                 use_int4_w4a16=self.quant_config.use_int4_w4a16,
                 block_shape=self.block_shape,
-                ignore_invalid_experts=(
-                    _ON_GFX90A
-                    and expert_map is not None
-                    and activation == MoEActivation.RELU2_NO_MUL
-                    and self._lora_context is None
-                ),
             )
         )
 
