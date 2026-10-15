@@ -347,6 +347,12 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 use_int8_w8a16=self.quant_config.use_int8_w8a16,
                 use_int4_w4a16=self.quant_config.use_int4_w4a16,
                 block_shape=self.block_shape,
+                ignore_invalid_experts=(
+                    _ON_GFX90A
+                    and expert_map is not None
+                    and activation == MoEActivation.RELU2_NO_MUL
+                    and self._lora_context is None
+                ),
             )
         )
 
@@ -595,7 +601,21 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 )
 
         # separate function is required for MoE + LoRA
-        self.moe_sum(intermediate_cache3, output)
+        if (
+            _ON_GFX90A
+            and expert_map is not None
+            and activation == MoEActivation.RELU2_NO_MUL
+            and self._lora_context is None
+        ):
+            # Expert assignment skipped nonlocal rows and the workspace aliases
+            # GEMM1 storage: sum only the rows that were written.
+            from vllm.model_executor.layers.fused_moe.rocm_gfx90a_moe_sum import (
+                sum_local_experts,
+            )
+
+            sum_local_experts(intermediate_cache3, output, topk_ids, expert_map)
+        else:
+            self.moe_sum(intermediate_cache3, output)
 
     def moe_sum(self, input: torch.Tensor, output: torch.Tensor) -> None:
         ops.moe_sum(input, output)
