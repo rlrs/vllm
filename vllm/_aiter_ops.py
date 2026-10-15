@@ -237,6 +237,47 @@ def if_aiter_allreduce_supported(func: Callable) -> Callable:
     return wrapper
 
 
+@functools.cache
+def _use_gfx90a_fa2_prefill() -> bool:
+    # gfx90a varlen prefill runs on the FA2 (CK) build instead of AITER's
+    # flash_attn_varlen_func. Set VLLM_ROCM_GFX90A_FA2_PREFILL=0 to use AITER.
+    from vllm.platforms.rocm import on_gfx90a
+
+    return on_gfx90a() and os.environ.get("VLLM_ROCM_GFX90A_FA2_PREFILL", "1") != "0"
+
+
+def _gfx90a_fa2_varlen(
+    q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+    dropout_p, softmax_scale, causal, window_size, alibi_slopes, return_lse,
+    out, sink_ptr,
+):
+    from flash_attn import flash_attn_varlen_func as fa2_varlen
+
+    if (
+        sink_ptr is not None
+        or q.dtype not in (torch.float16, torch.bfloat16)
+        or dropout_p != 0
+    ):
+        raise ValueError(
+            "gfx90a FA2 prefill requires FP16/BF16, no sinks and zero dropout"
+        )
+    # FA2 does not allocate the attention matrix when dropout is zero.
+    result = fa2_varlen(
+        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+        dropout_p=0.0,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        window_size=(-1, -1) if window_size is None else window_size,
+        alibi_slopes=alibi_slopes,
+        return_attn_probs=return_lse,
+    )
+    value, lse = (result[0], result[1]) if return_lse else (result, None)
+    if out is not None:
+        out.copy_(value)
+        value = out
+    return (value, lse) if return_lse else value
+
+
 def _rocm_aiter_fused_moe_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -3161,6 +3202,13 @@ class rocm_aiter_ops:
 
         Note: This performs lazy import of aiter.flash_attn_varlen_func
         """
+        if _use_gfx90a_fa2_prefill():
+            return _gfx90a_fa2_varlen(
+                q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
+                max_seqlen_k, dropout_p, softmax_scale, causal, window_size,
+                alibi_slopes, return_lse, out, sink_ptr,
+            )
+
         from aiter import flash_attn_varlen_func
 
         return flash_attn_varlen_func(
