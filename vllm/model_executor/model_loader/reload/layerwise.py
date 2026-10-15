@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import inspect
+import os
 from collections.abc import Callable
 from functools import wraps
 from weakref import WeakKeyDictionary, WeakSet
@@ -183,9 +184,12 @@ def make_online_process_loader(layer: torch.nn.Module, param_name: str) -> Calla
         bound_args = loader_signature.bind(*args, **kwargs)
         bound_args.apply_defaults()
 
-        # Buffer loaded weights, track loading progress
-        info.loaded_weights.append((param_name, bound_args))
+        # Expert-parallel loaders explicitly decline nonlocal experts. Do not
+        # retain those device tensors until the local weights are complete.
         num_loaded, ret = get_numel_loaded(original_loader, bound_args)
+        if num_loaded == 0 and ret is False:
+            return ret
+        info.loaded_weights.append((param_name, bound_args))
         info.load_numel += num_loaded
 
         logger.debug(
@@ -200,7 +204,11 @@ def make_online_process_loader(layer: torch.nn.Module, param_name: str) -> Calla
             return ret
 
         # Log warnings allocating excessive buffers on device
-        if has_device_tensors(bound_args) and layer not in LOADING_LAYERS:
+        if (
+            os.environ.get("PRIME_RL_RELOAD_SKIP_BUFFER_DIAGNOSTICS") != "1"
+            and has_device_tensors(bound_args)
+            and layer not in LOADING_LAYERS
+        ):
             LOADING_LAYERS.add(layer)
             if len(LOADING_LAYERS) == 2:
                 names = sorted([layer.__class__.__name__ for layer in LOADING_LAYERS])

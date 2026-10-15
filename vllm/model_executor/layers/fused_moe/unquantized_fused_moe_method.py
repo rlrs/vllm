@@ -3,6 +3,8 @@
 
 from typing import TYPE_CHECKING
 
+import os
+
 import torch
 import torch.nn.functional as F
 
@@ -118,7 +120,9 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
         ):
             num_pad = 256 // weight.element_size()
             weight = F.pad(weight, (0, num_pad), "constant", 0)[..., :-num_pad]
-            torch.accelerator.empty_cache()
+            # Repeated RL weight reloads pay for this per layer; let them skip it.
+            if os.environ.get("PRIME_RL_RELOAD_SKIP_MOE_EMPTY_CACHE") != "1":
+                torch.accelerator.empty_cache()
 
         return weight
 
