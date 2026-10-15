@@ -143,8 +143,14 @@ class CPUOffloadingSpec(OffloadingSpec):
 
     def _uses_shared_region(self) -> bool:
         """Whether the worker CPU buffer is the shared mmap region (vs a private
-        per-rank tensor); replicated-layout dedup is gated on this being True."""
-        return current_platform.is_cuda_alike()
+        per-rank tensor); replicated-layout dedup is gated on this being True.
+
+        Not on ROCm: every worker cudaHostRegisters the whole shared region and
+        HIP charges each registration in full, so with a large CPU budget only
+        the first ranks pin it. The failed registration's error then surfaces
+        at the next kernel launch. Private per-rank pinned tensors pin each
+        rank's share once."""
+        return current_platform.is_cuda()
 
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
         mmap_region: SharedOffloadRegion | None = None
